@@ -449,6 +449,16 @@ fn lead(text: &str, a: usize, b: usize) -> usize {
     a + (raw.len() - raw.trim_start().len())
 }
 
+/// 「格式化」这一动作用于哪一段文本。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FormatScope {
+    /// 有选区就只动选中的那一截，没选区才格式化整份文件——快捷键走这条。
+    SelectionFirst,
+    /// 永远格式化整份文件。文件树右键说的是「格式化这个文件」，那一页上可能正留着
+    /// 一个不相干的选区，不能拿它当范围。
+    WholeFile,
+}
+
 impl EasyEditorApp {
     pub fn new(cc: &eframe::CreationContext<'_>, target: Option<PathBuf>) -> Self {
         let mut app = Self::bootstrap(&cc.egui_ctx, target);
@@ -1769,7 +1779,8 @@ impl EasyEditorApp {
         let scope = self.front_scope();
         self.pane_shortcuts(ctx, scope);
         if self.keymap.consume(ctx, "format") {
-            self.format_active();
+            // 有选区就只排版那一截，没选区才动整份文件
+            self.format_active(FormatScope::SelectionFirst);
         }
 
         // Esc 关查找栏：这个不绑定，属于「按了就管用」的习惯键。
@@ -2134,10 +2145,10 @@ impl EasyEditorApp {
 
     // ---------- 格式化 ----------
 
-    /// 格式化焦点面板里的整个文件。
+    /// 格式化焦点面板里的选区，没有选区就格式化整个文件。
     ///
     /// 只改 buffer 并标脏，不写盘、不开新面板——要不要落盘由用户按 Ctrl+S 决定。
-    fn format_active(&mut self) {
+    fn format_active(&mut self, scope: FormatScope) {
         let Some(idx) = self.focused_tab() else {
             self.status = "请先打开一个文件".into();
             return;
@@ -2147,18 +2158,52 @@ impl EasyEditorApp {
             self.status = "大文件为只读预览，无法格式化".into();
             return;
         }
-        match format::auto_format(&file.text, Some(file.path.as_path())) {
-            Ok(formatted) => {
-                if formatted == file.text {
-                    self.status = "已经是格式化后的样子".into();
+        // 从日志、接口响应里挑一段 JSON 出来排版是最常做的一件事，而那一截之外的整份
+        // 文件根本不是合法 JSON —— 拿全文去解析只会还用户一句「格式化失败」。
+        let selected = matches!(scope, FormatScope::SelectionFirst)
+            .then(|| file.selection_range)
+            .flatten()
+            .filter(|(a, b)| a != b);
+        let outcome = match selected {
+            Some(range) => format::format_span(&file.text, range, Some(file.path.as_path())),
+            None => {
+                let len = file.text.len();
+                format::auto_format(&file.text, Some(file.path.as_path()))
+                    .map(|text| (0, len, text))
+            }
+        };
+        match outcome {
+            Ok((start, end, body)) => {
+                let whole_file = selected.is_none();
+                if body == file.text[start..end] {
+                    self.status = if whole_file {
+                        "已经是格式化后的样子".into()
+                    } else {
+                        "选中那截已经是格式化后的样子".into()
+                    };
                     return;
                 }
-                let caret = file.caret_byte.min(formatted.len());
-                file.text = formatted;
-                file.reindex();
-                file.refresh_dirty();
-                file.caret_byte = caret;
-                self.status = "已格式化，Ctrl+S 保存".into();
+                // 排版完选区还盖着那一块（和 Ctrl+/ 注释同一个路子）；整份文件那条路
+                // 光标留在原位，越界就贴到结尾。
+                let to = start + body.len();
+                let caret = if whole_file {
+                    file.caret_byte.min(to)
+                } else {
+                    to
+                };
+                file.pending_edit = Some(PendingEdit {
+                    range: Some((start, end)),
+                    insert: body,
+                    caret: Some(caret),
+                });
+                if !whole_file {
+                    file.pending_select = Some((start, to));
+                }
+                self.status = if whole_file {
+                    "已格式化，Ctrl+S 保存".into()
+                } else {
+                    "已格式化选中部分，Ctrl+S 保存".into()
+                };
                 self.revalidate_find();
             }
             Err(e) => self.status = format!("格式化失败：{e}"),
@@ -2215,10 +2260,12 @@ impl EasyEditorApp {
     }
 
     /// 文件树右键的格式化：已经打开的文件改 buffer（等 Ctrl+S），没打开的原地写盘。
+    ///
+    /// 这一条永远排整份文件——菜单说的是「格式化这个文件」，那一页上留着的选择跟它无关。
     fn format_file(&mut self, path: PathBuf) {
         if let Some(idx) = self.tabs.iter().position(|t| t.path == path) {
             self.activate_tab(idx);
-            self.format_active();
+            self.format_active(FormatScope::WholeFile);
             return;
         }
         let name = path
@@ -2550,9 +2597,10 @@ impl EasyEditorApp {
                             // 逐块面板格式化
                             let ids = self.panes.pane_ids();
                             for p in ids {
-                                if self.panes.payload_of(p).copied().is_some_and(|k| k.is_editor()) {
+                                if self.panes.payload_of(p).copied().is_some_and(|k| k.is_editor())
+                                {
                                     self.panes.set_focus(p);
-                                    self.format_active();
+                                    self.format_active(FormatScope::WholeFile);
                                 }
                             }
                             println!("[verify] split 格式化完成 status={}", self.status);
@@ -6517,6 +6565,84 @@ mod tests {
         app.journal_toggle();
         frame(&mut app, &ctx, vec![]);
         assert!(app.tabs[0].text.contains(crate::journal::RULE));
+    }
+
+    /// 在笔记里挑中一段 JSON 排版：只许动那一截，其余一字不改。
+    ///
+    /// 用户报的就是这条——笔记里选中接口返回按格式化，等来一句「格式化失败」：
+    /// 老代码只有一条路，拿整份文件去解析，而中文注脚当然不是合法 JSON。
+    #[test]
+    fn formatting_a_selection_only_touches_that_selection() {
+        let raw = "接口返回：\n[{\"id\":1,\"name\":\"a\"}]\n以上是全部。\n";
+        let (ctx, mut app, dir) = app_in_folder("easy-editor-app-format-span", raw);
+        app.open_file(dir.join("a.txt"), None);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+
+        let text = app.tabs[0].text.clone();
+        let a = text.find("[{").unwrap();
+        let b = a + "[{\"id\":1,\"name\":\"a\"}]".len();
+        app.tabs[0].selection_range = Some((a, b));
+        app.format_active(FormatScope::SelectionFirst);
+        assert!(
+            app.status.starts_with("已格式化选中部分"),
+            "选区格式化没成：{}",
+            app.status
+        );
+        // 排完选区仍旧盖着这一段，接着按能在两个状态间来回跳
+        let pretty = "[\n  {\n    \"id\": 1,\n    \"name\": \"a\"\n  }\n]";
+        assert_eq!(app.tabs[0].pending_select, Some((a, a + pretty.len())));
+        frame(&mut app, &ctx, vec![]);
+
+        assert_eq!(
+            app.tabs[0].text,
+            format!("接口返回：\n{pretty}\n以上是全部。\n"),
+            "选区外的注脚被改了"
+        );
+
+        // 同一份文件按整份排版仍旧要红：这正是上一段要绕开的那条路
+        app.tabs[0].selection_range = None;
+        app.format_active(FormatScope::WholeFile);
+        assert!(
+            app.status.starts_with("格式化失败"),
+            "整份不是合法 JSON，不该假装成功：{}",
+            app.status
+        );
+
+        // 已经排版过的那一截再按一次只说一声，不闷头重写装作干了活
+        app.tabs[0].selection_range = Some((a, a + pretty.len()));
+        app.format_active(FormatScope::SelectionFirst);
+        assert_eq!(app.status, "选中那截已经是格式化后的样子");
+        assert!(app.tabs[0].pending_edit.is_none(), "没改动就别排一笔编辑");
+    }
+
+    /// 整块缩进在中间的选区排版后跟着行首缩进走，不把版面拽歪；排完选区还盖着那一块。
+    #[test]
+    fn formatting_a_selection_keeps_the_line_indent() {
+        let raw = "{\n  \"payload\": \n    {\"a\":1,\"b\":2}\n}\n";
+        let (ctx, mut app, dir) = app_in_folder("easy-editor-app-format-indent", raw);
+        app.open_file(dir.join("a.txt"), None);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+
+        let text = app.tabs[0].text.clone();
+        let a = text.find("{\"a\":1").unwrap();
+        let b = a + "{\"a\":1,\"b\":2}".len();
+        app.tabs[0].selection_range = Some((a, b));
+        app.format_active(FormatScope::SelectionFirst);
+        let pretty = "{\n      \"a\": 1,\n      \"b\": 2\n    }";
+        assert_eq!(app.tabs[0].pending_select, Some((a, a + pretty.len())));
+        frame(&mut app, &ctx, vec![]);
+
+        assert_eq!(&app.tabs[0].text[a..a + pretty.len()], pretty);
+        assert_eq!(
+            &app.tabs[0].text[..a],
+            "{\n  \"payload\": \n    ",
+            "选区外的缩进被吃了"
+        );
+        assert_eq!(&app.tabs[0].text[a + pretty.len()..], "\n}\n");
     }
 
     fn key_press(key: Key, modifiers: Modifiers) -> egui::Event {

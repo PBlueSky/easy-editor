@@ -4,7 +4,7 @@
 
 一个用 **Rust + egui** 写的 Windows 桌面编辑器。功能不多，但每一样都能天天用：文件树、和文件页签排在同一条上的终端页签、递归分屏、文本内工作日志块、能连 MySQL 的 SQL 块（结果就摆在正文下面）、光标位置前后跳转、全局搜索、查找替换、语法高亮，快捷键全部可改。
 
-**当前版本** v0.8.0 ｜ **平台** Windows 10 / 11 x64 ｜ **许可** MIT
+**当前版本** v0.8.1 ｜ **平台** Windows 10 / 11 x64 ｜ **许可** MIT
 
 发布包是**单文件 exe**（约 12 MB，压缩后 5.2 MB），不需要 .NET、Electron 或任何运行时。
 
@@ -41,7 +41,7 @@
 | 拖拽打开 | 从资源管理器把文件或文件夹拖到窗口上，松手前中间浮一句提示 | [#打开文件](#打开文件) |
 | `.txt` 文件关联 | 启动时把自己登记进 Windows 的「打开方式」和「默认应用」列表，双击文件带进来就直接打开 | [.txt 文件关联](#txt-文件关联) |
 | 选词高亮 | 鼠标选中一个词，全文所有相同词立刻标出来 | [#查找与替换](#查找与替换) |
-| JSON / XML 格式化 | 只改内存里的 buffer，`Ctrl+S` 才落盘 | [#格式化](#格式化) |
+| JSON / XML 格式化 | 有选区就只排那一截，外面的注脚不用是合法 JSON；只改内存里的 buffer，`Ctrl+S` 才落盘 | [#格式化](#格式化) |
 | 中文输入法 | 新建对话框、编辑器正文、终端三处都能直接打拼音 | [#输入法](#输入法) |
 | 中英文混排对齐 | 基线校正过，中文不会掉到行底 | [#中英文基线](#中英文基线) |
 | 深浅主题 | 连 Windows 系统标题栏的底色和按钮字形一起刷 | [#系统标题栏得自己刷](#系统标题栏得自己刷) |
@@ -64,7 +64,7 @@
 两个包都能用：没带 `rg.exe` 时全局搜索自动回退到内置扫描，只是大仓里慢一些。每个包旁边有同名 `.sha256.txt`，校验一下：
 
 ```powershell
-Get-FileHash .\EasyEditor-0.8.0-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\EasyEditor-0.8.1-windows-x64.zip -Algorithm SHA256
 ```
 
 ### 从源码跑
@@ -421,7 +421,9 @@ LIMIT 50;
 
 ### 格式化
 
-`Alt+Shift+F` 格式化**当前面板里的整个文件**：直接在 buffer 上改、标成未保存，按 `Ctrl+S` 才落盘，不会新开面板或新标签。文件树右键的「格式化」对 JSON / XML 有效：已打开的文件走上面这条路径，没打开就原地读、格式化、写回。支持 JSON（`serde_json`）和 XML（轻量 token 流缩进），按扩展名或内容特征判断格式；只读预览的大文件会明确拒绝而不是静默失败。
+`Alt+Shift+F` 格式化**当前面板里的文本**：有选区就只排那一截，没选区才动整份文件。直接在 buffer 上改、标成未保存，按 `Ctrl+S` 才落盘，不会新开面板或新标签。文件树右键的「格式化」对 JSON / XML 有效：已打开的文件走上面这条路径（但永远排整份文件——菜单说的是「格式化这个文件」，页面上留着的选择跟它无关），没打开就原地读、格式化、写回。支持 JSON（`serde_json`）和 XML（轻量 token 流缩进），按扩展名或内容特征判断格式；只读预览的大文件会明确拒绝而不是静默失败。
+
+选区那条路是从用户的抱怨来的：笔记里挑一段接口返回按格式化，等到的是一句「格式化失败」——整份文件是中文注脚夹一段 JSON，拿全文去解析当然崩。现在选中的那截单独解析，排版结果粘回原处，选区外的字节一个不动；选区那一行开头若是纯缩进，排版出来的每一行都跟着这个缩进走（粘在行中间的选区不补缩进，那种位置续排反而把版面拽歪）。排完选区仍旧盖着这一段，紧接着复制或者再按一次都不用重新选；那一截本来就是排版好的，就照直说「选中那截已经是格式化后的样子」，不会闷头重写一遍装作干了活。
 
 ### 输入法
 
@@ -483,7 +485,7 @@ LIMIT 50;
 | `Alt+Shift++` / `Alt+Shift+-` | 向右 / 向下拆分 |
 | `Alt+← / ↑ / ↓ / →` | 聚焦左 / 上 / 下 / 右侧面板 |
 | `Ctrl+Shift+Tab` / `Ctrl+Alt+Shift+Tab` | 下一个 / 上一个面板 |
-| `Alt+Shift+F` | 格式化（JSON / XML，只改 buffer） |
+| `Alt+Shift+F` | 格式化（JSON / XML，只改 buffer；有选区就只排选区） |
 | `F1` | 快捷键设置 |
 | `F12` | 截图，存到 `%APPDATA%\easy-editor\screenshot.bmp` |
 
@@ -608,7 +610,7 @@ Windows 上启动时会把自己登记成能打开 `.txt` 的程序，于是两�
 
 ```bash
 cargo check                             # 只做类型检查，最快
-cargo test                              # 351 个单元测试
+cargo test                              # 360 个单元测试
 cargo build                             # 调试构建 → target/debug/easy-editor.exe
 cargo build --release                   # 发布构建 → target/release/easy-editor.exe
 cargo clippy --all-targets              # 需要 rustup component add clippy
@@ -630,7 +632,7 @@ cargo test -- --ignored --nocapture     # 两条会真起进程：PTY 端到端 
 mkdir -p dist/EasyEditor
 cp target/release/easy-editor.exe dist/EasyEditor/EasyEditor.exe   # 和窗口标题保持一致
 cp README.md README.zh-CN.md LICENSE dist/EasyEditor/
-powershell -NoProfile -Command "Compress-Archive -Path dist\EasyEditor -DestinationPath dist\EasyEditor-0.8.0-windows-x64.zip -Force"
+powershell -NoProfile -Command "Compress-Archive -Path dist\EasyEditor -DestinationPath dist\EasyEditor-0.8.1-windows-x64.zip -Force"
 ```
 
 带 `rg.exe` 的那档把 `rg.exe` 和 `THIRD-PARTY-NOTICES.txt` 也放进 `dist\EasyEditor\` 再压一次，后缀写 `-with-rg`；两个包各配一份 `.sha256.txt`。
@@ -865,6 +867,14 @@ Chrome 无头截图在小窗口下不可靠：`--window-size=128,128`、`160,160
 无头测试在这儿踩到第二个坑：`auto_sized` 的窗口点掉列表里那条连接、表单展开后会**长高**，所以「表单里的标签都在」这种断言必须用点击之后那一帧的 `area_rect` 去筛，用点击之前的矩形会把新长出来的那半截当成「没画」。
 
 第三个坑是筛出来的文字里混进了**窗口背后**那一层。欢迎页那几行大字的位置正好落在浮窗矩形里，于是「窗口内任意两处文字不许重叠」全成了假阳性。按裁剪框筛是对的，但不能写成 `area.contains_rect(c.clip_rect)`——egui 的裁剪框只往右下开到屏幕边缘（窗口正文那一格实测是 `[464,294] - [1400,880]`，而窗口矩形是 `[463,293] - [937,588]`），这种框永远不可能被窗口包含，`contains_rect` 会把窗口自己的文字一起筛掉、测试改口说「列表里没画出连接名」。能信的是左上角：谁的内容就谁的框，起点不会跑到自己外面去，所以判据是 `area.contains(c.clip_rect.min)`。
+
+### 格式化选区交回的是字节范围，不是一份新文件
+
+`Alt+Shift+F` 以前只有一条路：把整份 buffer 交给 `format::auto_format`，结果整体替换。用户报的「选中一段 JSON 却提示格式化失败」就红在这儿——文件是一行日志、一段笔记，中间夹着接口返回，整份当然不是合法 JSON。出问题的一直不是格式化器，是范围。
+
+所以 `format::format_span(full, range, path)` 交回 `(start, end, body)`，上层只替换这一段。两处细节是承重的。**这个编辑器里所有下标都是字节偏移**——`caret_byte`、`selection_range`、`PendingEdit::range` 都是——所以摘掉拖选顺手带进来的首尾空白要写 `selected.len() - selected.trim_start().len()`，不能数字符：笔记是中文写的，按字符数算，粘回去正好切在一个汉字的中间（`span_cuts_multibyte_text_safely`）。另一处是 pretty 出来的每一行跟着选区所在行的缩进走，因为从第 4 列开始的块，收尾的 `}` 也得停在第 4 列；但只有那一行前面确实是纯空白才补缩进——选区夹在半行中间时不补，那种位置续排反而把周围版面拽歪。
+
+文件树右键那条故意走另一个范围。菜单点的是「格式化这个文件」，说的不是屏幕上正留着的那块选择；拿残留选区偷偷缩小活儿，是那种最坏的小聪明。
 
 ## 贡献与许可
 

@@ -48,6 +48,58 @@ pub fn format_json(text: &str) -> Result<String, String> {
         .map_err(|e| format!("JSON 序列化错误: {e}"))
 }
 
+/// 只格式化一段选区，返回该替换掉的**字节范围**和替换内容。
+///
+/// 从日志、接口响应里挑一段 JSON 出来排版是常态：那截内容是合法的，整份文件却根本不是，
+/// 拿全文去解析只会还用户一句「解析失败」。所以这里切出选区、格式化，再把范围交回上层
+/// 原地替换——选区外一个字节都不动。
+///
+/// pretty 出来的第二行起按**选区所在行的缩进**续排：`    {` 排版下来，闭合的 `}` 也该停在
+/// 第 4 列，否则粘回原处就歪了。选区夹在半行中间（前面还有别的内容）时不加缩进，那种位置
+/// 续排反而是画蛇添足。
+pub fn format_span(
+    full: &str,
+    range: (usize, usize),
+    path: Option<&Path>,
+) -> Result<(usize, usize, String), String> {
+    let (from, to) = (range.0.min(range.1), range.0.max(range.1));
+    let Some(selected) = full.get(from..to) else {
+        return Err("选区位置对不上当前内容，重新选一次再试".into());
+    };
+    // 首尾空白不算选区内容：拖选时常多带到行尾，连着换行一起排版会粘出一行空行
+    let core = selected.trim();
+    let lead = selected.len() - selected.trim_start().len();
+    let start = from + lead;
+    let end = start + core.len();
+    if core.is_empty() {
+        return Err("选区里只有空白，没有可格式化的内容".into());
+    }
+    let pretty = auto_format(core, path)?;
+    // 两个格式化器都只在结尾补了一个换行，去掉它，剩下的就是正文
+    let body = pretty.trim_end_matches('\n');
+    let indent = line_indent_before(full, start);
+    let replaced = if indent.is_empty() {
+        body.to_string()
+    } else {
+        body.replace('\n', &format!("\n{indent}"))
+    };
+    Ok((start, end, replaced))
+}
+
+/// `at` 那一行开头已有的缩进；那一行在 `at` 之前还有别的内容就不算缩进。
+fn line_indent_before(full: &str, at: usize) -> String {
+    let Some(before) = full.get(..at) else {
+        return String::new();
+    };
+    let line_start = before.rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let head = &before[line_start..];
+    if head.chars().all(|c| c == ' ' || c == '\t') {
+        head.to_string()
+    } else {
+        String::new()
+    }
+}
+
 /// 轻量级 XML pretty-print。
 ///
 /// 不引入完整 XML 解析库，而是基于 token 流做缩进：
@@ -295,6 +347,11 @@ fn skip_spaces_collect<'a>(
 mod tests {
     use super::*;
 
+    /// 按 `format_span` 给的范围把结果粘回原文——上层替换做的就是这一件事。
+    fn splice(full: &str, s: usize, e: usize, body: &str) -> String {
+        format!("{}{}{}", &full[..s], body, &full[e..])
+    }
+
     #[test]
     fn json_simple() {
         let raw = r#"{"a":1,"b":[2,3]}"#;
@@ -352,5 +409,105 @@ mod tests {
         let raw = r#"<root><a/></root>"#;
         let out = auto_format(raw, Some(std::path::Path::new("test.xml"))).unwrap();
         assert!(out.contains("  <a/>"));
+    }
+
+    /// 日志里挑一段 JSON 出来排版：选区外一个字都不能动。
+    #[test]
+    fn span_formats_only_the_selected_slice() {
+        let full = "2026-11-27 10:00 resp {\"a\":1,\"b\":[2,3]} end\n";
+        let from = full.find('{').unwrap();
+        let to = full.find('}').unwrap() + 1;
+        let (s, e, body) = format_span(full, (from, to), Some(Path::new("a.txt"))).unwrap();
+        assert_eq!((s, e), (from, to), "替换范围就是选区本身");
+        assert_eq!(
+            body,
+            "{\n  \"a\": 1,\n  \"b\": [\n    2,\n    3\n  ]\n}",
+            "选区没排成 pretty"
+        );
+        // 拼回去以后，前后那两句日志原样还在
+        let spliced = format!("{}{}{}", &full[..s], body, &full[e..]);
+        assert!(spliced.starts_with("2026-11-27 10:00 resp {"));
+        assert!(spliced.ends_with("\n} end\n"), "选区外的内容被改了：{spliced}");
+    }
+
+    /// 数组和对象一样，都是选区里独立的一段。
+    #[test]
+    fn span_handles_arrays_and_objects() {
+        let full = "body=[1,2,3]\n";
+        let from = full.find('[').unwrap();
+        let to = full.find(']').unwrap() + 1;
+        let (_, _, body) = format_span(full, (from, to), Some(Path::new("a.txt"))).unwrap();
+        assert_eq!(body, "[\n  1,\n  2,\n  3\n]");
+
+        let full = r#"{"k":"v"}"#;
+        let (_, _, body) = format_span(full, (0, full.len()), Some(Path::new("a.json"))).unwrap();
+        assert_eq!(body, "{\n  \"k\": \"v\"\n}");
+    }
+
+    /// 选区缩进在某一列上时，排版出来的每一行跟着那一列走，粘回原处不散架。
+    #[test]
+    fn span_keeps_the_line_indent() {
+        let full = "<outer>\n    {\"a\":1}\n</outer>";
+        let from = full.find('{').unwrap();
+        let to = full.find('}').unwrap() + 1;
+        let (s, e, body) = format_span(full, (from, to), None).unwrap();
+        assert_eq!(s, from);
+        assert_eq!(e, to);
+        assert_eq!(body, "{\n      \"a\": 1\n    }", "缩进没续上：{body:?}");
+        // 拼回去整段仍然是原来那一块，行首的 4 空格没被吃掉
+        let spliced = format!("{}{}{}", &full[..s], body, &full[e..]);
+        assert_eq!(
+            spliced,
+            "<outer>\n    {\n      \"a\": 1\n    }\n</outer>"
+        );
+    }
+
+    /// 夹在半行中间的选区不补缩进——那一行前面还有别的内容，续排是画蛇添足。
+    #[test]
+    fn span_in_the_middle_of_a_line_adds_no_indent() {
+        let full = "let x = {\"a\":1};\n";
+        let from = full.find('{').unwrap();
+        let to = full.find('}').unwrap() + 1;
+        let (_, _, body) = format_span(full, (from, to), None).unwrap();
+        assert_eq!(body, "{\n  \"a\": 1\n}");
+    }
+
+    /// 选区两头多带的空白和换行不算内容：替换范围收紧到 `{`…`}`，结果里也不留空行。
+    #[test]
+    fn span_ignores_surrounding_whitespace() {
+        let full = "\n  {\"a\":1}  \n";
+        let (s, e, body) = format_span(full, (0, full.len()), None).unwrap();
+        assert_eq!(&full[s..e], "{\"a\":1}", "替换范围没收紧到选区内容本身");
+        assert_eq!(body, "{\n    \"a\": 1\n  }", "缩进没跟着那一行已有的两格续排");
+        assert!(!body.contains("\n\n"), "不该把选区里的换行一起带进来");
+        assert_eq!(splice(full, s, e, &body), "\n  {\n    \"a\": 1\n  }  \n");
+    }
+
+    /// 排不出来要说清楚为什么，而不是静默什么都不做。
+    #[test]
+    fn span_reports_what_it_could_not_format() {
+        // 选区是空的
+        assert_eq!(format_span("abc", (1, 1), None), Err("选区里只有空白，没有可格式化的内容".into()));
+        // 全是空白
+        assert_eq!(format_span("a   b", (1, 4), None), Err("选区里只有空白，没有可格式化的内容".into()));
+        // 内容不是 JSON 也不是 XML
+        let e = format_span("hello world", (0, 5), None).unwrap_err();
+        assert!(e.contains("无法识别格式"), "错误没说到点上：{e}");
+        // 坏 JSON 要把服务器的原话留着
+        let e = format_span("{\"a\":,}", (0, 7), None).unwrap_err();
+        assert!(e.contains("JSON 解析错误"), "错误没说到点上：{e}");
+        // 范围对不上当前内容（比如文件刚被别的编辑改过）
+        assert!(format_span("{}", (0, 99), None).is_err());
+    }
+
+    /// 中文选区：字节偏移必须落在字符边界上，不能 panic 也不能切坏字。
+    #[test]
+    fn span_cuts_multibyte_text_safely() {
+        let full = "说明：{\"名称\":\"值\"} 完";
+        let from = full.find('{').unwrap();
+        let to = full.find('}').unwrap() + 1;
+        let (s, e, body) = format_span(full, (from, to), None).unwrap();
+        assert_eq!(&full[s..e], &full[from..to]);
+        assert!(body.contains("\"名称\": \"值\""), "中文内容丢了：{body}");
     }
 }

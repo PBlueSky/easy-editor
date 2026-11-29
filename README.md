@@ -4,7 +4,7 @@
 
 A Windows desktop editor written in **Rust + egui**. It does not have many features — it has the ones you use every day: file tree, terminal tabs that sit in the same strip as your file tabs, recursive split panes, journal blocks inside plain text files, SQL blocks that run against MySQL with the results sitting right under the text, cursor position back/forward, project-wide search, find and replace, syntax highlighting, and every keybinding is yours to change.
 
-**Current version** v0.8.0 | **Platform** Windows 10 / 11 x64 | **License** MIT
+**Current version** v0.8.1 | **Platform** Windows 10 / 11 x64 | **License** MIT
 
 The release package is a **single exe** (about 12 MB, 5.2 MB zipped). No .NET, no Electron, no runtime of any kind.
 
@@ -41,7 +41,7 @@ The release package is a **single exe** (about 12 MB, 5.2 MB zipped). No .NET, n
 | Drag and drop | Drag files or a folder in from Explorer; while your button is still down a hint floats in the middle of the window | [Opening files](#opening-files) |
 | `.txt` file association | Registers itself into the Windows "Open with" list and Settings → Default apps at start-up, and opens whatever file you double-clicked | [.txt file association](#txt-file-association) |
 | Word occurrence highlight | Select a word with the mouse and every identical word in the file is marked immediately | [Find and replace](#find-and-replace) |
-| JSON / XML formatting | Edits the in-memory buffer only; nothing touches the disk until `Ctrl+S` | [Formatting](#formatting) |
+| JSON / XML formatting | A selection is formatted on its own — prose around it never has to parse; edits the in-memory buffer only, nothing touches the disk until `Ctrl+S` | [Formatting](#formatting) |
 | East Asian input methods | Pinyin and Japanese work in the new-file dialog, the rename box, the editor body and the terminal | [Input methods](#input-methods) |
 | CJK / Latin alignment | Baselines are corrected, so Chinese glyphs do not sink to the bottom of the line | [CJK baseline](#cjk-baseline) |
 | Light and dark themes | Repaints the Windows system title bar colour and button glyphs along with them | [System title bar](#the-system-title-bar-has-to-be-repainted-by-hand) |
@@ -64,7 +64,7 @@ Grab one of the packages from the [Releases](https://github.com/PBlueSky/easy-ed
 Both packages work: without `rg.exe`, project-wide search silently falls back to the built-in scanner — a bit slower on large repos. Each package ships with a matching `.sha256.txt`; verify it:
 
 ```powershell
-Get-FileHash .\EasyEditor-0.8.0-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\EasyEditor-0.8.1-windows-x64.zip -Algorithm SHA256
 ```
 
 ### Run from source
@@ -423,7 +423,9 @@ Not every arrow press is recorded — the cursor has to **sit still for 350 ms**
 
 ### Formatting
 
-`Alt+Shift+F` formats **the whole file in the current pane**: it edits the buffer directly, marks it unsaved, and only reaches the disk when you press `Ctrl+S`. It never opens a new pane or tab. "Format" in the file tree context menu works on JSON / XML: an already-open file goes through the path above, a closed one is read, formatted and written back in place. JSON (`serde_json`) and XML (lightweight token-stream indentation) are detected by extension or content signature. Read-only large-file previews are refused explicitly rather than failing silently.
+`Alt+Shift+F` formats **the text in the current pane**: a selection is formatted on its own, and only with nothing selected does the whole file move. It edits the buffer directly, marks it unsaved, and only reaches the disk when you press `Ctrl+S`. It never opens a new pane or tab. "Format" in the file tree context menu works on JSON / XML: an already-open file goes through the path above — but always as the whole file, since the menu says "format this file" and whatever selection happens to be sitting on that tab has nothing to do with it — while a closed one is read, formatted and written back in place. JSON (`serde_json`) and XML (lightweight token-stream indentation) are detected by extension or content signature. Read-only large-file previews are refused explicitly rather than failing silently.
+
+The selection path exists because of a complaint: picking a response body out of a note and pressing format returned 格式化失败 — "formatting failed". The file was Chinese prose with a JSON fragment inside, and parsing the whole of it was always going to break. Now only the selected slice is parsed, and the result is spliced back with every byte outside the selection untouched. If the selected block sits alone on its line, the pretty-printed lines inherit that line's indentation; a selection in the middle of a line gets no indent bolted on, since re-indenting there would knock the layout sideways. The selection keeps covering the block afterwards, so copying it or pressing the chord again needs no re-select — and when that slice was already pretty, the app says so instead of rewriting it to look busy.
 
 ### Input methods
 
@@ -483,7 +485,7 @@ Everything below is the default and everything is rebindable in `F1`.
 | `Alt+Shift++` / `Alt+Shift+-` | Split right / split down |
 | `Alt+← / ↑ / ↓ / →` | Focus the left / top / bottom / right pane |
 | `Ctrl+Shift+Tab` / `Ctrl+Alt+Shift+Tab` | Next / previous pane |
-| `Alt+Shift+F` | Format (JSON / XML, buffer only) |
+| `Alt+Shift+F` | Format (JSON / XML, buffer only; a selection limits it to the selection) |
 | `F1` | Keybinding settings |
 | `F12` | Screenshot, saved to `%APPDATA%\easy-editor\screenshot.bmp` |
 
@@ -608,7 +610,7 @@ About 26,900 lines of Rust in a single binary crate, 24 source files:
 
 ```bash
 cargo check                             # type checking only, fastest
-cargo test                              # 351 unit tests
+cargo test                              # 360 unit tests
 cargo build                             # debug build → target/debug/easy-editor.exe
 cargo build --release                   # release build → target/release/easy-editor.exe
 cargo clippy --all-targets              # requires rustup component add clippy
@@ -630,7 +632,7 @@ cargo test -- --ignored --nocapture     # two tests that really spawn processes:
 mkdir -p dist/EasyEditor
 cp target/release/easy-editor.exe dist/EasyEditor/EasyEditor.exe   # keep it identical to the window title
 cp README.md README.zh-CN.md LICENSE dist/EasyEditor/
-powershell -NoProfile -Command "Compress-Archive -Path dist\EasyEditor -DestinationPath dist\EasyEditor-0.8.0-windows-x64.zip -Force"
+powershell -NoProfile -Command "Compress-Archive -Path dist\EasyEditor -DestinationPath dist\EasyEditor-0.8.1-windows-x64.zip -Force"
 ```
 
 For the `-with-rg` variant, drop `rg.exe` and `THIRD-PARTY-NOTICES.txt` into `dist\EasyEditor\` and compress again. Each package gets its own `.sha256.txt`.
@@ -863,6 +865,14 @@ The fix is that this window's body width is a locked constant (460 pt at the def
 One more thing the headless test had to learn here: an `auto_sized` window **grows** when the form opens after you click a connection, so assertions about the form have to filter by the `area_rect` read after that click. Using the rect captured before it reports every newly grown row as "not painted".
 
 The third trap was text from *behind* the window leaking into the results. The welcome page's big headings sit inside the floating window's rect, so "no two labels in the window overlap" was failing on pairs that were never in the window. Filtering by clip rect is the right idea but not with `area.contains_rect(c.clip_rect)`: egui's clip rects only extend down-and-right to the screen edge — the window's own content pass is `[464,294] - [1400,880]` while the window rect is `[463,293] - [937,588]` — so `contains_rect` rejects the window's own text and the test flips to complaining that the list never painted `本机`. The corner you can trust is the top-left: content belonging to an area never starts its clip outside it, hence `area.contains(c.clip_rect.min)`.
+
+### Formatting a selection hands back byte offsets, not a new file
+
+`Alt+Shift+F` used to have one path: hand the entire buffer to `format::auto_format`, swap the result in. That is what made "format the JSON I just selected" answer 格式化失败 — the file was a log line or a paragraph of notes with a response body inside it, and the whole of it is not valid JSON. The formatter was never the problem; the scope was.
+
+So `format::format_span(full, range, path)` returns `(start, end, body)` and the caller replaces exactly that range. Two details are load-bearing. **Every index in this editor is a byte offset** — `caret_byte`, `selection_range`, `PendingEdit::range` — so peeling the whitespace a drag-selection drags along is `selected.len() - selected.trim_start().len()`, not a character count; count characters here and the splice lands in the middle of a CJK character the moment the note is written in Chinese (`span_cuts_multibyte_text_safely`). And the pretty-printed lines inherit the indentation of the line the selection sits on, because a block selected at column 4 has to *end* at column 4 too — but only when nothing but whitespace precedes it on that line; a selection in the middle of a line gets no indent bolted on, since continuing the indent there would knock the surrounding layout sideways.
+
+The file tree's "Format" deliberately takes the other scope. That menu item names a file, not a region, and the tab may well be sitting on a selection that has nothing to do with the request — silently formatting that instead of the file would be the worse kind of clever.
 
 ## Contributing and license
 
