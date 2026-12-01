@@ -222,7 +222,9 @@ fn failed_row(ui: &mut Ui, depth: usize, err: &str, retry: impl FnOnce()) {
             egui::pos2(rect.right() - btn_w - 4.0, rect.bottom()),
         ),
         RichText::new(err.to_owned()).size(crate::theme::sm(ui)).color(color),
-    );
+    )
+    // 侧栏那一格只有一行的宽度，长报错必然截断；不挂个悬浮，被切掉的尾巴就再也找不回来了
+    .on_hover_text(err);
     if ui
         .put(
             egui::Rect::from_min_size(

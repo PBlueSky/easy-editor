@@ -8446,6 +8446,90 @@ mod tests {
         );
     }
 
+    /// 一条真 1064 的量级：服务端原文连语句带尾巴，折下来七八行。
+    const LONG_SYNTAX_ERROR: &str = "MySqlError { ERROR 1064 (42000): You have an error in your SQL syntax; \
+        check the manual that corresponds to your MySQL server version for the right syntax to use near \
+        'FORM orders o LEFT JOIN order_items i ON i.order_id = o.id LEFT JOIN customers c ON c.id = o.customer_id \
+        WHERE o.created_at > 2026-01-01 AND o.status IN (new, paid, shipped) GROUP BY o.customer_id \
+        HAVING cnt > 3 ORDER BY cnt DESC LIMIT 100' at line 7 }";
+
+    /// 结果区矮到只够露报错的开头时，剩下的那一截必须有第二条路走得通。
+    ///
+    /// 底部面板最矮 120 pt，扣掉页签栏、抬头、状态行，红字只剩两三行位置；一条真
+    /// 1064 折下来七八行。光靠面板里那截，用户只剩「拖高面板」和「找那根滚动条」两条路，
+    /// 而这两条都不会被想到——「看全文」那一扇连原句一起给，「复制报错」给整段。
+    #[test]
+    fn a_failed_panel_leaves_a_way_to_read_the_whole_error() {
+        let (ctx, mut app, _dir) = app_on_sql_block("ee_sql_err_full");
+        app.database = DatabasePanel::with_hub(
+            crate::db::DbHub::with_driver(|_| {
+                Ok(Box::new(crate::db::MockDriver::failing(LONG_SYNTAX_ERROR)))
+            }),
+            vec![crate::db::ConnectionSpec {
+                name: "本机".into(),
+                database: "test".into(),
+                ..Default::default()
+            }],
+        );
+        app.sql_run_block();
+        settle_results(&mut app, &ctx);
+        // 面板矮到报错排不完，正是用户报的那个样子
+        let out = frame_at(&mut app, &ctx, egui::vec2(1400.0, 470.0), vec![]);
+        let shown = texts(&out);
+        for chip in ["看全文", "复制报错"] {
+            assert!(shown.iter().any(|t| t == chip), "报错面板少了「{chip}」：{shown:?}");
+        }
+
+        // 「复制报错」给的是整段，不是屏上露出来的那一截
+        let out = click_first(&mut app, &ctx, &out, "复制报错");
+        let want = format!("1064 · {LONG_SYNTAX_ERROR}");
+        assert!(
+            copied(&out).contains(&want),
+            "剪贴板里不是完整报错：{:?}",
+            copied(&out)
+        );
+
+        // 「看全文」那一扇：报错排得下，报错那条语句也整个摊开
+        let base = frame(&mut app, &ctx, vec![]);
+        let out = click_first(&mut app, &ctx, &base, "看全文");
+        let laid = collect(&out);
+        let tail = laid
+            .iter()
+            .find(|(t, _, _)| t.contains("at line 7 }"))
+            .expect("没有一扇把报错整段铺开");
+        assert!(
+            tail.2.contains_rect(tail.1),
+            "报错还是被裁了：文字 {:?} 裁剪区 {:?}",
+            tail.1,
+            tail.2
+        );
+        assert!(
+            laid.iter().any(|(t, _, _)| t == "SELECT id FROM a"),
+            "全文窗口里没摊开报错那条语句：{:?}",
+            laid.iter().map(|(t, _, _)| t).collect::<Vec<_>>()
+        );
+    }
+
+    /// 画出来的文字：文本、它自己的矩形、包着它的那层裁剪区。
+    ///
+    /// `seen()` 只问「沾上边就算」，量「有没有被裁」得连裁剪区一起交出来。
+    fn collect(out: &egui::FullOutput) -> Vec<(String, Rect, Rect)> {
+        fn walk(shape: &egui::Shape, clip: Rect, v: &mut Vec<(String, Rect, Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    v.push((t.galley.job.text.clone(), t.galley.rect.translate(t.pos.to_vec2()), clip))
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, clip, v)),
+                _ => {}
+            }
+        }
+        let mut v = Vec::new();
+        for cs in &out.shapes {
+            walk(&cs.shape, cs.clip_rect, &mut v);
+        }
+        v
+    }
+
     #[test]
     fn a_finished_block_gets_its_status_written_back() {
         let (ctx, mut app, _dir) = app_on_sql_block("ee_sql_mark_done");

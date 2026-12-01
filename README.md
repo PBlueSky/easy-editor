@@ -4,7 +4,7 @@
 
 A Windows desktop editor written in **Rust + egui**. It does not have many features — it has the ones you use every day: file tree, terminal tabs that sit in the same strip as your file tabs, recursive split panes, journal blocks inside plain text files, SQL blocks that run against MySQL with the results sitting right under the text, cursor position back/forward, project-wide search, find and replace, syntax highlighting, and every keybinding is yours to change.
 
-**Current version** v0.8.1 | **Platform** Windows 10 / 11 x64 | **License** MIT
+**Current version** v0.8.2 | **Platform** Windows 10 / 11 x64 | **License** MIT
 
 The release package is a **single exe** (about 12 MB, 5.2 MB zipped). No .NET, no Electron, no runtime of any kind.
 
@@ -64,7 +64,7 @@ Grab one of the packages from the [Releases](https://github.com/PBlueSky/easy-ed
 Both packages work: without `rg.exe`, project-wide search silently falls back to the built-in scanner — a bit slower on large repos. Each package ships with a matching `.sha256.txt`; verify it:
 
 ```powershell
-Get-FileHash .\EasyEditor-0.8.1-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\EasyEditor-0.8.2-windows-x64.zip -Algorithm SHA256
 ```
 
 ### Run from source
@@ -238,6 +238,7 @@ Ten results in one strip would squeeze the editor out, so only one of them is on
 - **`1/3`, `2/3`, `3/3`** in each panel title, so the order within a batch survives switching tabs
 
 - Each panel header carries `回块` (jump back to the block it came from), `放大` / `收起` (put *this* result into its own resizable window — the way to read a wide table that the bottom strip cannot stretch to fit), `复制` (the whole result as tab-separated text, ready to paste into a spreadsheet), `导出` (CSV), `关掉整块` (close every tab of this submission) and `✕`
+- **A failed statement gets `看全文` and `复制报错` in that same header instead.** The red text is the server's own message — a real 1064 quotes the offending SQL inside it and wraps to seven or eight lines — while the strip is 120 pt at its shortest, which after the tab bar and the header leaves room for about three. `看全文` opens the whole message together with the complete statement that produced it in its own scrollable window; `复制报错` puts the entire message on the clipboard; what is on screen stays selectable. A truncated tail should not be reachable only by dragging the strip taller and hunting for a thin scrollbar
 - Grid cells are single-line and truncated — that is what keeps a wide table readable. Right-clicking any cell is the one place for copying that cell, its row or the whole table, and for the SQL export below
 - **Wide tables scroll sideways.** `egui_extras` gives a table body a vertical bar and nothing else, so the grid is wrapped in its own horizontal scroll area — header and body travel together, so columns cannot slip out of alignment. Each column starts 20 characters wide, keeps an 8-character floor and is still drag-resizable; the `#` column starts at 4½ characters with a 3-character floor (it narrowed once the `▸` at the head of the row went away) and slides along with the rest. One caveat the nesting brings: the table's vertical bar now sits at the right edge of the *content*, so it can be off-screen while you are scrolled left — the wheel still scrolls vertically there
 - **The results strip asks the shared style table for its text sizes.** Cell values, column names and the body text of the pop-out / row-detail / full-cell windows all render at `TextStyle::Monospace` (13 pt); timestamps, row counts, row numbers and the hint line under the tabs use `TextStyle::Small` (11.5 pt) — the same table `theme.rs` sets for the toolbar and the side panels. This area used to carry its own 10.5 / 11 / 11.5, one size per call site, so it sat a whole step below everything else in the window and a result looked tiny right after you had been reading SQL at 14 pt. Row pitch and column widths are measured from that size too: one row is the glyph height plus 5 pt, one column is 20 glyph widths, so the numbers cannot drift apart when the table changes. `Ctrl` + `+` / `-` still only moves the editor and terminal text
@@ -311,7 +312,7 @@ The mark is claimed by a hash of the connection's fields (`ConnectionSpec::stamp
 
 **Several connections run at the same time, really.** Each connection has its own background thread and replies are matched by (connection, statement id), so a three-minute report on one connection never stops another from answering `SELECT 1`. A `⏳N` badge on a sidebar row is how many statements that connection still owes. The auto-run gate follows the same split: it only holds when *this* connection still has outstanding replies.
 
-**`Database ▸ Sidebar database tree`** opens the `Database` tab: connection → databases → tables, each level fetched lazily the first time you expand it, with a `重试` (retry) button on the row that failed. Double-click a table to copy its qualified name; its context menu also copies a ready-made `SELECT * FROM db.table LIMIT 100;`.
+**`Database ▸ Sidebar database tree`** opens the `Database` tab: connection → databases → tables, each level fetched lazily the first time you expand it, with a `重试` (retry) button on the row that failed — one tree row is one line, so hovering that row shows the error in full. Double-click a table to copy its qualified name; its context menu also copies a ready-made `SELECT * FROM db.table LIMIT 100;`.
 
 The tree is three columns of meaning, not a wall of labels: a `▸` / `▾` chevron in its own column (expand only — clicking it never changes what a block would hit), one glyph per level (`◆` connection, `▤` database, `▦` table) tinted by the accent when that row is the live one, and the name. The whole row is the button, so the hit target is a row rather than 14 px of text, and the selected row gets a filled background instead of a colour the theme may already be using elsewhere.
 
@@ -593,7 +594,7 @@ About 26,900 lines of Rust in a single binary crate, 24 source files:
 | `src/database.rs` | Sidebar `Database` tab and the connection manager window: cached tree, in-flight requests, the connection draft, and the live session state (`○` / `⏳` / `✓` / `✗`) with the fingerprint that retires it |
 | `src/db/mod.rs` | Engine-agnostic protocol: `ConnectionSpec` → `Driver`, one worker thread per connection, events back out, plus `MockDriver` so the UI is testable without a server |
 | `src/db/mysql.rs` | The only file that knows MySQL: connect options, the text protocol → cells, one statement per call |
-| `src/results.rs` | Results dock: one panel per statement, batch headers, pop-out window, status write-back, TSV for `复制`, RFC 4180 CSV for `导出`, sideways scroll, multi-row selection (click any cell / `Ctrl` / `Shift`, blank click clears), per-row detail window with a form/JSON side, single-row and batch `导出…INSERT` — one statement or one per row — and `导出…UPDATE` on the cell's right-click menu, with the auto-increment columns optional |
+| `src/results.rs` | Results dock: one panel per statement, batch headers, pop-out window (a wide table, or the whole error with the statement that produced it), `复制报错` for a failed statement, status write-back, TSV for `复制`, RFC 4180 CSV for `导出`, sideways scroll, multi-row selection (click any cell / `Ctrl` / `Shift`, blank click clears), per-row detail window with a form/JSON side, single-row and batch `导出…INSERT` — one statement or one per row — and `导出…UPDATE` on the cell's right-click menu, with the auto-increment columns optional |
 | `src/nav.rs` | Cursor position history |
 | `src/format.rs` | JSON / XML formatting |
 | `src/keymap.rs` | Configurable keybindings: action ids, serialization, conflict detection |
@@ -610,7 +611,7 @@ About 26,900 lines of Rust in a single binary crate, 24 source files:
 
 ```bash
 cargo check                             # type checking only, fastest
-cargo test                              # 360 unit tests
+cargo test                              # 361 unit tests
 cargo build                             # debug build → target/debug/easy-editor.exe
 cargo build --release                   # release build → target/release/easy-editor.exe
 cargo clippy --all-targets              # requires rustup component add clippy
@@ -632,7 +633,7 @@ cargo test -- --ignored --nocapture     # two tests that really spawn processes:
 mkdir -p dist/EasyEditor
 cp target/release/easy-editor.exe dist/EasyEditor/EasyEditor.exe   # keep it identical to the window title
 cp README.md README.zh-CN.md LICENSE dist/EasyEditor/
-powershell -NoProfile -Command "Compress-Archive -Path dist\EasyEditor -DestinationPath dist\EasyEditor-0.8.1-windows-x64.zip -Force"
+powershell -NoProfile -Command "Compress-Archive -Path dist\EasyEditor -DestinationPath dist\EasyEditor-0.8.2-windows-x64.zip -Force"
 ```
 
 For the `-with-rg` variant, drop `rg.exe` and `THIRD-PARTY-NOTICES.txt` into `dist\EasyEditor\` and compress again. Each package gets its own `.sha256.txt`.

@@ -550,7 +550,25 @@ impl ResultsDock {
                     let height = ui.available_height() - 12.0;
                     grid(ui, panel, height, skip_auto);
                 } else {
-                    body(ui, panel, skip_auto);
+                    // 报错原文 + 整条原句在这一扇里全铺开，还排不下的走窗口自己的滚动条。
+                    // 底部那一格矮的时候只够露个开头，这扇就是为那一截留的。
+                    let stmt = match &panel.slot {
+                        Slot::Failed(_) => Some(panel.stmt.clone()),
+                        _ => None,
+                    };
+                    ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if let Some(stmt) = stmt {
+                                ui.label(weak("报错的是这一句："));
+                                ui.add(
+                                    egui::Label::new(RichText::new(stmt).monospace())
+                                        .selectable(true),
+                                );
+                                ui.separator();
+                            }
+                            body(ui, panel, skip_auto, true);
+                        });
                 }
             });
         if !open {
@@ -846,7 +864,7 @@ fn open_panel(ui: &mut Ui, panel: &mut Panel, act: &mut Clicked, skip_auto: &mut
         .show(ui, |ui| {
             header(ui, panel, act);
             ui.separator();
-            body(ui, panel, skip_auto);
+            body(ui, panel, skip_auto, false);
         });
     // 左边一条状态色。面板连着排的时候，标题和语句都长得差不多，
     // 扫一眼颜色才分得出哪几条成了、哪条砸了。
@@ -1102,6 +1120,27 @@ fn header(ui: &mut Ui, panel: &mut Panel, act: &mut Clicked) {
             {
                 act.close_runs.push(panel.run);
             }
+            if let Slot::Failed(err) = &panel.slot {
+                // 报错原文十几行是常事，底部那一格拖矮一点就只剩个开头。
+                // 「看全文」把这截单开一扇：整段排得下，也犯不着去够那根滚动条。
+                let zoom = if act.popup == Some(panel.task) {
+                    "收起"
+                } else {
+                    "看全文"
+                };
+                if crate::theme::chip(ui, zoom)
+                    .on_hover_text("单独开一个窗口读这段报错，多长都排得下")
+                    .clicked()
+                {
+                    act.zoom_toggle = Some(panel.task);
+                }
+                if crate::theme::chip(ui, "复制报错")
+                    .on_hover_text("整段拷进剪贴板。面板里那一截只能拖选，长了容易漏尾巴。")
+                    .clicked()
+                {
+                    ui.ctx().copy_text(err.clone());
+                }
+            }
             if matches!(&panel.slot, Slot::Done(one) if one.is_query()) {
                 // 窗口开着就换成「收起」，否则点了没反应的样子会让人反复按
                 let text = if act.popup == Some(panel.task) { "收起" } else { "放大" };
@@ -1161,7 +1200,9 @@ fn header(ui: &mut Ui, panel: &mut Panel, act: &mut Clicked) {
     );
 }
 
-fn body(ui: &mut Ui, panel: &mut Panel, skip_auto: &mut bool) {
+/// 面板正文。`roomy` = 这一格有多少空间用多少：单独拉出去的窗口给 `true`，
+/// 底部那一格给 `false`——报错排不完时，两处能走的路不一样，指错比不指更糟。
+fn body(ui: &mut Ui, panel: &mut Panel, skip_auto: &mut bool, roomy: bool) {
     if matches!(&panel.slot, Slot::Done(one) if one.is_query()) {
         // 列表高度跟着这一格剩下的空间走，不钉死在一个数上：底栏拖到多高就能一次看
         // 多少行。以前写死 120 pt，把底栏拉高一截，多出来的地方全空着，
@@ -1195,7 +1236,12 @@ fn body(ui: &mut Ui, panel: &mut Panel, skip_auto: &mut bool) {
                         .strong(),
                 )
                 .selectable(true),
-            );
+            )
+            .on_hover_text(if roomy {
+                "整段报错连原句都在这一扇里，还排不下就走窗口右边的滚动条"
+            } else {
+                "这一截排不下时用抬头的「看全文」单开一扇，整段连原句都在那儿"
+            });
         }
         Slot::Done(one) => {
             ui.label(write_line(one));
