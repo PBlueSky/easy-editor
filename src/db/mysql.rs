@@ -79,6 +79,14 @@ impl MysqlDriver {
             })
             .collect();
 
+        // 这三个数住在 OK 包里，而 OK 包只活在「还没抽过行」那一态：`Iterator::next`
+        // 处理完空结果集就把状态推成 Done，包体跟着丢掉，再问就只剩 0。写操作恰好一条
+        // 行都没有，第一轮 `next` 立刻执行——放在循环之后读，INSERT / UPDATE 永远报
+        // 「影响 0 行」。SELECT 这边没有 OK 包，先读后读都是 0，不受影响。
+        let affected_rows = result.affected_rows();
+        let warnings = result.warnings();
+        let last_insert_id = result.last_insert_id().unwrap_or(0);
+
         let mut rows: Vec<Vec<Cell>> = Vec::with_capacity(max_rows.min(64));
         let mut truncated = false;
         for row in result.by_ref() {
@@ -89,10 +97,6 @@ impl MysqlDriver {
             }
             rows.push((0..row.len()).map(|i| to_cell(row.as_ref(i))).collect());
         }
-        // 这几个数要等结果集读完才是终值，所以放在循环之后取
-        let affected_rows = result.affected_rows();
-        let warnings = result.warnings();
-        let last_insert_id = result.last_insert_id().unwrap_or(0);
         // 截断时剩下的行还得由 result 的 Drop 抽干才能让连接回到可用状态。
         // 主动在这儿等一下：耗时要把这段算进去，否则界面显示「12 ms」而线程还在
         // 后台默默读几百万行，用户看到的就是「早就好了但一直转圈」。
@@ -327,5 +331,23 @@ mod tests {
             capped.truncated || capped.rows.len() < 2,
             "max_rows=1 要么截断要么本来就只有一行"
         );
+
+        // 写操作的条数住在 OK 包里，而 OK 包撑不过第一次 `next()`。这几条断言盯的就是
+        // `run_one` 里读数的先后顺序：挪到抽行之后，INSERT / UPDATE 会一律报「影响 0 行」。
+        driver
+            .execute("CREATE TEMPORARY TABLE ee_t (id INT PRIMARY KEY AUTO_INCREMENT, n INT)", 10)
+            .unwrap();
+        let ins = driver
+            .execute("INSERT INTO ee_t (n) VALUES (1), (2), (3)", 10)
+            .unwrap();
+        assert!(ins.columns.is_empty(), "写操作不该被当成查询");
+        assert_eq!(ins.affected_rows, 3, "插三条就得报三条");
+        assert!(ins.last_insert_id > 0, "自增 id 也要带回来");
+
+        let upd = driver.execute("UPDATE ee_t SET n = n + 10", 10).unwrap();
+        assert_eq!(upd.affected_rows, 3, "整表加十，三行都动了");
+
+        let del = driver.execute("DELETE FROM ee_t WHERE n = 11", 10).unwrap();
+        assert_eq!(del.affected_rows, 1, "配不上的行不该算进去");
     }
 }

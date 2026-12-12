@@ -278,6 +278,28 @@ pub const ACTIONS: &[ActionDef] = &[
         group: "编辑",
         default: "Alt+Shift+F",
     },
+    // 整行移动：`Alt+↑/↓` 已经给了「聚焦上/下面板」，这里多按一个 Shift。
+    // 归属按「完全吻合优先」判（见 `Keymap::owns`），所以这一下不会被面板聚焦抢走。
+    ActionDef {
+        id: "move_line_up",
+        label: "上移整行",
+        group: "编辑",
+        default: "Alt+Shift+Up",
+    },
+    ActionDef {
+        id: "move_line_down",
+        label: "下移整行",
+        group: "编辑",
+        default: "Alt+Shift+Down",
+    },
+    // 列块（Notepad++ 式矩形选区）。`Ctrl+Alt+Shift+*` 这一档里只占用过 pane_prev，
+    // 换个字母即可；拖拽那条走鼠标，不占键位。
+    ActionDef {
+        id: "column_block",
+        label: "选区折成列块",
+        group: "编辑",
+        default: "Ctrl+Alt+Shift+A",
+    },
 ];
 
 pub fn default_binding(action: &str) -> &'static str {
@@ -763,6 +785,29 @@ mod tests {
         assert!(!km.owns("open_folder", Key::O, ctrl_shift));
         assert!(km.owns("open_folder", Key::O, ctrl));
         assert!(!km.owns("open_file", Key::O, ctrl));
+    }
+
+    /// 整行上下移动和「聚焦上/下面板」共用方向键，差一个 Shift。
+    /// 归属按完全吻合优先，所以 `Alt+Shift+↓` 归移动整行、`Alt+↓` 仍旧归面板聚焦。
+    #[test]
+    fn move_line_and_pane_focus_split_on_the_extra_shift() {
+        let km = Keymap::default();
+        let alt = Modifiers::ALT;
+        let alt_shift = Modifiers::ALT | Modifiers::SHIFT;
+
+        assert!(km.owns("move_line_down", Key::ArrowDown, alt_shift));
+        assert!(!km.owns("focus_pane_down", Key::ArrowDown, alt_shift));
+        assert!(km.owns("focus_pane_down", Key::ArrowDown, alt));
+        assert!(!km.owns("move_line_down", Key::ArrowDown, alt));
+
+        assert!(km.owns("move_line_up", Key::ArrowUp, alt_shift));
+        assert!(!km.owns("focus_pane_up", Key::ArrowUp, alt_shift));
+        assert!(km.owns("focus_pane_up", Key::ArrowUp, alt));
+        assert!(!km.owns("move_line_up", Key::ArrowUp, alt));
+
+        // 默认键位没和别的动作撞上，冲突检测也不该报警
+        assert_eq!(km.conflict_of("move_line_up"), None);
+        assert_eq!(km.conflict_of("move_line_down"), None);
     }
 
     /// `+` 和 `=` 是同一个物理键（打 `+` 要按 Shift），两种写法都得归「放大字号」。

@@ -1782,6 +1782,17 @@ impl EasyEditorApp {
             // 有选区就只排版那一截，没选区才动整份文件
             self.format_active(FormatScope::SelectionFirst);
         }
+        if self.keymap.consume(ctx, "move_line_up") {
+            self.queue_block(editor::BlockCmd::Up);
+        }
+        if self.keymap.consume(ctx, "move_line_down") {
+            self.queue_block(editor::BlockCmd::Down);
+        }
+        if self.keymap.consume(ctx, "column_block") {
+            if let Some(file) = self.focused_tab().and_then(|idx| self.tabs.get_mut(idx)) {
+                file.pending_column = true;
+            }
+        }
 
         // Esc 关查找栏：这个不绑定，属于「按了就管用」的习惯键。
         // 快速打开窗口自己也要用 Esc，所以它在前面时让路。
@@ -1857,6 +1868,16 @@ impl EasyEditorApp {
     /// `active` 被状态栏、侧栏、工具栏等三十来处读，留着它比逐个改调用点稳。
     fn sync_active(&mut self) {
         self.active = self.focused_tab();
+    }
+
+    /// 把快捷键表里的整行上下移动排给焦点面板那个文件。
+    ///
+    /// 只登记、不直接改正文：块编辑那几种操作都必须在 `ui.add(TextEdit)` 之前动手
+    /// （晚一帧正文就被 TextEdit 自己改过了），而这一段正好跑在所有面板绘制之前。
+    fn queue_block(&mut self, cmd: editor::BlockCmd) {
+        if let Some(file) = self.focused_tab().and_then(|idx| self.tabs.get_mut(idx)) {
+            file.pending_block = Some(cmd);
+        }
     }
 
     /// 在焦点面板旁边切出一块新面板（主窗口那棵树）。
@@ -6717,6 +6738,394 @@ mod tests {
         );
         assert_ne!(app.word_wrap, wrap, "Alt+Z 没切自动换行");
         assert_eq!(app.search.query, "", "Alt+Z 顺带的字符漏进了输入框");
+    }
+
+    /// 打开 `a.txt`，把正文的 `[a, b)` 铺成选区并让编辑器拿到焦点。
+    ///
+    /// 顺序照真人来：先点一下正文拿到焦点，再铺选区。没焦点的那一帧 egui 会把外部
+    /// 写进去的选区压回单光标（`TextEdit` 只在 `owns_ime_events` 时保留选区），
+    /// 块编辑的键又只认「焦点真在正文上」，两步反了什么都测不到。
+    fn app_on_selection(
+        dir_name: &str,
+        content: &str,
+        a: usize,
+        b: usize,
+    ) -> (egui::Context, EasyEditorApp, usize) {
+        let (ctx, mut app, dir) = app_in_folder(dir_name, content);
+        app.open_file(dir.join("a.txt"), None);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let idx = app.active.unwrap();
+        app.tabs[idx].pending_jump = Some(a);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        app.tabs[idx].pending_select = Some((a, b));
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        if a != b {
+            assert_eq!(
+                app.tabs[idx].selection_range,
+                Some((a, b)),
+                "前置条件不成立：选区没落到正文上"
+            );
+        }
+        (ctx, app, idx)
+    }
+
+    /// 选中两行按 Tab：整段缩进、焦点和选区都留在这段上，Shift+Tab 再退回去。
+    #[test]
+    fn tab_indents_the_selected_lines_without_leaving_the_editor() {
+        let (ctx, mut app, idx) =
+            app_on_selection("easy-editor-app-block-tab", "aaa\nbbb\nccc\n", 0, 8);
+
+        press_key(&mut app, &ctx, Key::Tab, Modifiers::NONE);
+        assert_eq!(app.tabs[idx].text, "    aaa\n    bbb\nccc\n");
+        assert_eq!(
+            app.tabs[idx].selection_range,
+            Some((4, 16)),
+            "缩进后选区没跟着这段走"
+        );
+
+        // 还按得动第二下才证明焦点没被 egui 拿去切控件
+        press_key(&mut app, &ctx, Key::Tab, Modifiers::NONE);
+        assert_eq!(app.tabs[idx].text, "        aaa\n        bbb\nccc\n");
+
+        press_key(&mut app, &ctx, Key::Tab, Modifiers::SHIFT);
+        assert_eq!(app.tabs[idx].text, "    aaa\n    bbb\nccc\n");
+    }
+
+    /// 在缩进行尾按回车：新行接上上一行的缩进，状态栏的行/列也跟着到位。
+    #[test]
+    fn enter_in_an_indented_line_continues_its_indent() {
+        let (ctx, mut app, idx) =
+            app_on_selection("easy-editor-app-block-enter", "    alpha\nbeta\n", 9, 9);
+
+        press_key(&mut app, &ctx, Key::Enter, Modifiers::NONE);
+        assert_eq!(app.tabs[idx].text, "    alpha\n    \nbeta\n");
+        assert_eq!(app.tabs[idx].caret_byte, 14);
+        assert_eq!((app.tabs[idx].line, app.tabs[idx].col), (2, 5));
+    }
+
+    /// Ctrl+D：复制光标所在行，光标跟着停到复制出来的那一份上。
+    #[test]
+    fn ctrl_d_duplicates_the_line_under_the_caret() {
+        let (ctx, mut app, idx) =
+            app_on_selection("easy-editor-app-block-ctrl-d", "aaa\nbbb\n", 5, 5);
+
+        press_key(&mut app, &ctx, Key::D, Modifiers::CTRL);
+        assert_eq!(app.tabs[idx].text, "aaa\nbbb\nbbb\n");
+        assert_eq!(app.tabs[idx].caret_byte, 9);
+        assert_eq!((app.tabs[idx].line, app.tabs[idx].col), (3, 2));
+        // 光标停在新行里同一个位置，所以再按一次是从这一行继续往下复制
+        press_key(&mut app, &ctx, Key::D, Modifiers::CTRL);
+        assert_eq!(app.tabs[idx].text, "aaa\nbbb\nbbb\nbbb\n");
+    }
+
+    /// Alt+Shift+↓ 把当前行压下去，+↑ 再换回来。
+    ///
+    /// 键位比 VS Code 多一个 Shift：`Alt+↑/↓` 已经给了「聚焦上/下面板」。
+    #[test]
+    fn alt_shift_arrows_move_the_line_under_the_caret() {
+        let (ctx, mut app, idx) =
+            app_on_selection("easy-editor-app-block-move", "aaa\nbbb\nccc\n", 5, 5);
+        let alt_shift = Modifiers::ALT | Modifiers::SHIFT;
+
+        press_key(&mut app, &ctx, Key::ArrowDown, alt_shift);
+        assert_eq!(app.tabs[idx].text, "aaa\nccc\nbbb\n");
+        assert_eq!(app.tabs[idx].caret_byte, 9);
+
+        press_key(&mut app, &ctx, Key::ArrowUp, alt_shift);
+        assert_eq!(app.tabs[idx].text, "aaa\nbbb\nccc\n");
+        assert_eq!(app.tabs[idx].caret_byte, 5);
+    }
+
+    /// 整段两行一起下移：选区仍旧盖着这段，方便连着按。
+    #[test]
+    fn alt_shift_down_moves_a_whole_selection_and_keeps_it_selected() {
+        let (ctx, mut app, idx) =
+            app_on_selection("easy-editor-app-block-move2", "aaa\nbbb\nccc\n", 0, 8);
+        let alt_shift = Modifiers::ALT | Modifiers::SHIFT;
+
+        press_key(&mut app, &ctx, Key::ArrowDown, alt_shift);
+        assert_eq!(app.tabs[idx].text, "ccc\naaa\nbbb\n");
+        assert_eq!(app.tabs[idx].selection_range, Some((4, 12)));
+
+        // 已经到底了：再按一次文本不动，键也已被摘走，不会漏给别处
+        press_key(&mut app, &ctx, Key::ArrowDown, alt_shift);
+        assert_eq!(app.tabs[idx].text, "ccc\naaa\nbbb\n");
+    }
+
+    /// 组字途中那一下 Tab 是给输入法选候选词的：正文一个字都不许动。
+    #[test]
+    fn tab_during_ime_composition_does_not_touch_the_text() {
+        let (ctx, mut app, idx) = app_on_selection("easy-editor-app-block-ime", "aaa\nbbb\n", 0, 8);
+
+        frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::Ime(egui::ImeEvent::Preedit {
+                    text: "测试".into(),
+                    active_range_chars: Some(0..2),
+                }),
+                key_press(Key::Tab, Modifiers::NONE),
+            ],
+        );
+        frame(&mut app, &ctx, vec![]);
+
+        let text = app.tabs[idx].text.clone();
+        assert!(
+            !text.contains("    "),
+            "组字途中的 Tab 缩进了正文：{text:?}"
+        );
+        assert!(text.contains("测试"), "候选串本该进正文，却没进去：{text:?}");
+    }
+
+    /// 选中两行按退格：删掉的只有那一截，删完光标停在缺口上。
+    #[test]
+    fn backspace_over_a_multiline_selection_deletes_exactly_that_block() {
+        let (ctx, mut app, idx) =
+            app_on_selection("easy-editor-app-block-backspace", "aaa\nbbb\nccc\n", 0, 8);
+
+        press_key(&mut app, &ctx, Key::Backspace, Modifiers::NONE);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.tabs[idx].text, "ccc\n");
+        assert_eq!(app.tabs[idx].caret_byte, 0);
+    }
+
+    /// 选中两行再粘贴：粘贴内容整段换掉选区，光标停到末尾，不用重新选。
+    #[test]
+    fn paste_replaces_the_multiline_selection() {
+        let (ctx, mut app, idx) =
+            app_on_selection("easy-editor-app-block-paste", "aaa\nbbb\nccc\n", 0, 8);
+
+        frame(&mut app, &ctx, vec![egui::Event::Paste("xxx\nyyy\n".into())]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.tabs[idx].text, "xxx\nyyy\nccc\n");
+        assert_eq!(app.tabs[idx].caret_byte, 8);
+    }
+
+    /// 列块键位：`Ctrl+Alt+Shift+A` 把当前的跨行选区折成矩形。
+    fn fold(app: &mut EasyEditorApp, ctx: &egui::Context) {
+        press_key(app, ctx, Key::A, Modifiers::CTRL | Modifiers::SHIFT | Modifiers::ALT);
+    }
+
+    /// 折成列块以后打字：每一下都同时落到块覆盖的每一行，第二下接着竖线走。
+    #[test]
+    fn a_column_block_types_on_every_line_it_covers() {
+        let (ctx, mut app, idx) =
+            app_on_selection("easy-editor-app-column-type", "aaa\nbbb\nccc\n", 0, 8);
+
+        fold(&mut app, &ctx);
+        assert!(app.tabs[idx].column.is_some(), "折块键没把选区变成列块");
+        // 折块不改正文，干净的文件不该因此标成已修改
+        assert_eq!(app.tabs[idx].text, "aaa\nbbb\nccc\n");
+
+        frame(&mut app, &ctx, vec![egui::Event::Text("X".into())]);
+        assert_eq!(app.tabs[idx].text, "X\nX\nccc\n", "打字只落到了光标那一行");
+        // 插入点落在改完之后第一行那一格后面（状态栏同一击要跟着报出行/列）
+        assert_eq!((app.tabs[idx].line, app.tabs[idx].col), (1, 2));
+
+        // 矩形改完收成一条竖线，接着敲第二下仍然按行分发
+        frame(&mut app, &ctx, vec![egui::Event::Text("Y".into())]);
+        assert_eq!(app.tabs[idx].text, "XY\nXY\nccc\n");
+    }
+
+    /// 列块按退格：先把圈住的那一截从每一行删掉，贴着行首就删无可删。
+    #[test]
+    fn a_column_block_backspace_clears_the_rectangle() {
+        let (ctx, mut app, idx) =
+            app_on_selection("easy-editor-app-column-back", "aaa\nbbb\nccc\n", 0, 8);
+
+        fold(&mut app, &ctx);
+        press_key(&mut app, &ctx, Key::Backspace, Modifiers::NONE);
+        assert_eq!(app.tabs[idx].text, "\n\nccc\n");
+        assert!(app.tabs[idx].column.is_some(), "退一步就丢块，接着没法改");
+
+        // 已经贴着行首：再退既不该改正文，也不该把退格漏给别处
+        press_key(&mut app, &ctx, Key::Backspace, Modifiers::NONE);
+        assert_eq!(app.tabs[idx].text, "\n\nccc\n");
+    }
+
+    /// 只圈住一格时折出来是一条竖线：`Delete` 打右边那一格，打字插进那一列。
+    #[test]
+    fn a_one_cell_column_block_edits_the_whole_column() {
+        // 起 1 止 9：三行都只盖住第 1 格
+        let (ctx, mut app, idx) =
+            app_on_selection("easy-editor-app-column-del", "aaa\nbbb\nccc\n", 1, 9);
+
+        fold(&mut app, &ctx);
+        press_key(&mut app, &ctx, Key::Delete, Modifiers::NONE);
+        assert_eq!(app.tabs[idx].text, "aa\nbb\ncc\n", "Delete 没整列打掉一格");
+
+        frame(&mut app, &ctx, vec![egui::Event::Text("Z".into())]);
+        assert_eq!(app.tabs[idx].text, "aZa\nbZb\ncZc\n");
+    }
+
+    /// 按住 Alt 拖过几行（Notepad++ 的习惯）：松手那一帧折成列块，之后打字按行分发。
+    #[test]
+    fn an_alt_drag_ends_as_a_column_block() {
+        let body = (1..=8)
+            .map(|i| format!("line {i}\n"))
+            .collect::<String>();
+        let (ctx, mut app, dir) = app_in_folder("easy-editor-app-column-drag", "seed\n");
+        std::fs::write(dir.join("c.txt"), &body).unwrap();
+        app.open_file(dir.join("c.txt"), None);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let idx = app.active.unwrap();
+
+        let out = frame(&mut app, &ctx, vec![]);
+        let rect = all_texts(&out)
+            .into_iter()
+            .find(|(s, _)| s == &body)
+            .map(|(_, r)| r)
+            .expect("正文没画出来");
+        let row = rect.height() / 8.0;
+        // 同一个 x、隔着两行按下和松开：折出来就是一列三行的矩形
+        let x = rect.left() + 20.0;
+        // `i.modifiers` 只跟着 `ModifiersChanged` 走（真机上是 winit 在按下 Alt 时发的），
+        // 指针事件自带的那份修饰键 egui 不拿来更新全局状态。
+        frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(Modifiers::ALT)]);
+        let alt_press = |pos: egui::Pos2, pressed: bool| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::ALT,
+                },
+            ]
+        };
+        frame(
+            &mut app,
+            &ctx,
+            alt_press(egui::pos2(x, rect.top() + row * 1.5), true),
+        );
+        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(egui::pos2(
+            x,
+            rect.top() + row * 3.5,
+        ))]);
+        frame(
+            &mut app,
+            &ctx,
+            alt_press(egui::pos2(x, rect.top() + row * 3.5), false),
+        );
+        assert!(app.tabs[idx].column.is_some(), "Alt 拖选没折成列块");
+
+        frame(&mut app, &ctx, vec![egui::Event::Text("Z".into())]);
+        let text = app.tabs[idx].text.clone();
+        assert!(
+            text.matches('Z').count() >= 2,
+            "拖出来的列块只改到一行：{text:?}"
+        );
+    }
+
+    /// 不带 Alt 的普通拖选只留线性选区，不该冒出矩形。
+    #[test]
+    fn a_plain_drag_does_not_make_a_column_block() {
+        let body = (1..=8)
+            .map(|i| format!("line {i}\n"))
+            .collect::<String>();
+        let (ctx, mut app, dir) = app_in_folder("easy-editor-app-plain-drag", "seed\n");
+        std::fs::write(dir.join("c.txt"), &body).unwrap();
+        app.open_file(dir.join("c.txt"), None);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let idx = app.active.unwrap();
+
+        let out = frame(&mut app, &ctx, vec![]);
+        let rect = all_texts(&out)
+            .into_iter()
+            .find(|(s, _)| s == &body)
+            .map(|(_, r)| r)
+            .expect("正文没画出来");
+        let row = rect.height() / 8.0;
+        let x = rect.left() + 20.0;
+        let from = egui::pos2(x, rect.top() + row * 1.5);
+        let to = egui::pos2(x, rect.top() + row * 3.5);
+        frame(&mut app, &ctx, pointer(from, egui::PointerButton::Primary, true));
+        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(to)]);
+        frame(&mut app, &ctx, pointer(to, egui::PointerButton::Primary, false));
+        assert_eq!(app.tabs[idx].column, None, "普通拖选冒出了矩形");
+    }
+
+    /// `Ctrl+C` 在列块下复制的是逐行拆出来的矩形，不是整段选区。
+    #[test]
+    fn a_column_block_copies_just_the_rectangle() {
+        let (ctx, mut app, idx) =
+            app_on_selection("easy-editor-app-column-copy", "aaa\nbbb\nccc\n", 0, 8);
+
+        fold(&mut app, &ctx);
+        // 真机上 egui-winit 在非 macOS 会把 `command` 跟着 `ctrl` 一起置位
+        let out = frame(
+            &mut app,
+            &ctx,
+            vec![key_press(Key::C, Modifiers::CTRL | Modifiers::COMMAND)],
+        );
+        assert_eq!(copied(&out), vec!["aaa\nbbb".to_string()]);
+        assert!(app.tabs[idx].column.is_some(), "复制不该退出列块");
+        assert_eq!(app.tabs[idx].text, "aaa\nbbb\nccc\n", "复制不该改正文");
+    }
+
+    /// Esc 退出列块：正文一个字都不动。
+    #[test]
+    fn escape_leaves_column_mode_without_touching_the_text() {
+        let (ctx, mut app, idx) =
+            app_on_selection("easy-editor-app-column-esc", "aaa\nbbb\nccc\n", 0, 8);
+
+        fold(&mut app, &ctx);
+        frame(&mut app, &ctx, vec![key_press(Key::Escape, Modifiers::NONE)]);
+        assert_eq!(app.tabs[idx].column, None);
+        assert_eq!(app.tabs[idx].text, "aaa\nbbb\nccc\n", "Esc 不该顺手改正文");
+
+        // egui 的 `Memory::begin_pass` 见到没带修饰键的 Esc 本来就会把焦点从正文摘掉，
+        // 列块那边只能认「按了 Esc」，不能再去查焦点。
+    }
+
+    /// 光标自己挪了（方向键）矩形就作废，作废以后键要还给编辑器：
+    /// 再打字只落进光标那一行，而不是重新按行分发。
+    #[test]
+    fn a_moved_caret_leaves_column_mode_and_keys_go_back_to_the_editor() {
+        let (ctx, mut app, idx) =
+            app_on_selection("easy-editor-app-column-caret", "aaa\nbbb\nccc\n", 0, 8);
+
+        fold(&mut app, &ctx);
+        press_key(&mut app, &ctx, Key::ArrowRight, Modifiers::NONE);
+        assert_eq!(
+            app.tabs[idx].column,
+            None,
+            "方向键挪了光标，矩形就该作废"
+        );
+
+        frame(&mut app, &ctx, vec![egui::Event::Text("Z".into())]);
+        assert_eq!(app.tabs[idx].text, "aZaa\nbbb\nccc\n");
+    }
+
+    /// 列块里开始打拼音：那串 preedit 是整个输入法在用，不能吞掉开头那个字母。
+    /// 所以当场退出列块，拼音照常落到光标那一行。
+    #[test]
+    fn ime_composition_leaves_column_mode_without_eating_the_letters() {
+        let (ctx, mut app, idx) =
+            app_on_selection("easy-editor-app-column-ime", "aaa\nbbb\nccc\n", 0, 8);
+
+        fold(&mut app, &ctx);
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+                text: "zhong".into(),
+                active_range_chars: Some(0..5),
+            })],
+        );
+        assert_eq!(app.tabs[idx].column, None, "组字途中还占着列块");
+        let text = app.tabs[idx].text.clone();
+        assert_eq!(text.matches("zhong").count(), 1, "拼音漏给了每一行：{text:?}");
+        assert!(text.contains("zhong"), "拼音被吞了：{text:?}");
     }
 
     /// 搜索框里按过回车以后，焦点回到正文：正文里再按回车只能换行，不该把全局搜索

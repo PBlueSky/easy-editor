@@ -7,7 +7,8 @@ use std::sync::Arc;
 use eframe::egui::epaint::text::Row;
 use eframe::egui::text::{CCursor, LayoutJob, TextFormat};
 use eframe::egui::{
-    self, pos2, Color32, FontId, Galley, Rect, ScrollArea, Sense, TextEdit, Ui, Vec2,
+    self, pos2, Color32, FontId, Galley, Key, Modifiers, Rect, ScrollArea, Sense, TextEdit, Ui,
+    Vec2,
 };
 use unicode_width::UnicodeWidthChar as _;
 
@@ -52,6 +53,13 @@ pub struct OpenFile {
     /// 外部请求的选区（字节范围）。写进 TextEdit 状态，效果和鼠标拖选一样，
     /// 因此会照常触发选词高亮。
     pub pending_select: Option<(usize, usize)>,
+    /// 快捷键层排过来的跨行块操作（整行上下移动）。
+    /// 编辑器在 `show` 里取走它，和键盘直接按下的那几种走同一条路。
+    pub pending_block: Option<BlockCmd>,
+    /// 正生效的列块（Notepad++ 式矩形选区），None 就是普通选区。
+    pub column: Option<ColumnBlock>,
+    /// 快捷键层排过来的「把当前选区折成列块」。
+    pub pending_column: bool,
     /// 大文件：只读虚拟渲染
     pub large: bool,
     /// 每行起始字节偏移，大文件模式下按需切片
@@ -107,6 +115,9 @@ impl OpenFile {
             jump_without_focus: false,
             pending_edit: None,
             pending_select: None,
+            pending_block: None,
+            column: None,
+            pending_column: false,
             large,
             line_offsets,
             matches: Arc::new(Vec::new()),
@@ -187,6 +198,8 @@ impl OpenFile {
         self.text.replace_range(start..end, &edit.insert);
         self.reindex();
         self.refresh_dirty();
+        // 外部改了正文，矩形对不上了：列块是按行列坐标记的，插一段进去全都错位
+        self.column = None;
         self.matches = Arc::new(Vec::new());
         self.current_match = None;
         // 块头回写 `[待执行]`→`[失败]` 会让后面所有字节前移，红底得跟着挪，
@@ -245,6 +258,917 @@ pub fn compute_line_offsets(text: &str) -> Vec<usize> {
         }
     }
     offsets
+}
+
+// ---------------------------------------------------------------------------
+// 跨行块编辑：Tab 缩进 / 回车续缩进 / Ctrl+D 复制行 / Alt+Shift+↑↓ 移动整行
+// ---------------------------------------------------------------------------
+
+/// Tab 按一下补这么多空格。不做「探测文件缩进风格」：手敲的人要的是每按一次动一格。
+const INDENT_UNIT: &str = "    ";
+
+/// 字节位置 -> 所在行的行首。
+fn line_start_at(text: &str, byte: usize) -> usize {
+    let byte = byte.min(text.len());
+    text[..byte].rfind('\n').map_or(0, |i| i + 1)
+}
+
+/// 字节位置 -> 所在行的行尾（不含换行，含可能存在的 `\r`）。
+fn line_end_at(text: &str, byte: usize) -> usize {
+    let start = line_start_at(text, byte);
+    match text[start..].find('\n') {
+        Some(i) => start + i,
+        None => text.len(),
+    }
+}
+
+/// 字节位置所在行的 `(行首, 连换行一起的行尾)`。
+fn line_span(text: &str, byte: usize) -> (usize, usize) {
+    let start = line_start_at(text, byte);
+    let end = match text[start..].find('\n') {
+        Some(i) => start + i + 1,
+        None => text.len(),
+    };
+    (start, end)
+}
+
+/// 去掉行尾换行后的内容。
+fn line_body(slice: &str) -> &str {
+    slice.trim_end_matches(['\r', '\n'])
+}
+
+/// 行首那段缩进。
+fn indent_of(line: &str) -> &str {
+    let kept = line.trim_start_matches([' ', '\t']);
+    &line[..line.len() - kept.len()]
+}
+
+/// 这一行的行尾用的是哪种换行符。CRLF 的文件里插裸 `\n` 会混出两种行尾。
+fn eol_at(text: &str, byte: usize) -> &'static str {
+    let end = line_end_at(text, byte);
+    if end > 0 && text.as_bytes()[end - 1] == b'\r' {
+        "\r\n"
+    } else {
+        "\n"
+    }
+}
+
+/// 一次跨行编辑的改动清单：`(旧起, 旧止, 换上什么)`，按位置升序且互不重叠。
+///
+/// 新文本和「旧字节 -> 新字节」都从这一张表算出来，选区才不会和正文错位——
+/// 缩进是按行逐条改的，一条一条手动推位移太容易漏。
+struct BlockEdits {
+    items: Vec<(usize, usize, String)>,
+}
+
+impl BlockEdits {
+    fn push(&mut self, at: usize, len: usize, insert: String) {
+        self.items.push((at, at + len, insert));
+    }
+
+    /// 旧字节偏移换算到新文本。落在被改动那一段里的贴到改动尾部：
+    /// 光标不会被夹进刚插进去的缩进中间。
+    fn map(&self, old: usize) -> usize {
+        let mut delta: isize = 0;
+        for &(start, end, ref insert) in &self.items {
+            if old < start {
+                break;
+            }
+            let after = delta + insert.len() as isize - (end - start) as isize;
+            if old <= end {
+                return (end as isize + after).max(0) as usize;
+            }
+            delta = after;
+        }
+        (old as isize + delta).max(0) as usize
+    }
+
+    fn render(&self, text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut pos = 0;
+        for (start, end, insert) in &self.items {
+            out.push_str(&text[pos..*start]);
+            out.push_str(insert);
+            pos = *end;
+        }
+        out.push_str(&text[pos..]);
+        out
+    }
+
+    /// 跑完这一轮。没有实际改动就返回 None，别把干净文件标成已修改。
+    fn finish(self, text: &str, a: usize, b: usize) -> Option<(String, usize, usize)> {
+        if self.items.is_empty() {
+            return None;
+        }
+        let out = self.render(text);
+        let (na, nb) = (self.map(a).min(out.len()), self.map(b).min(out.len()));
+        Some((out, na, nb))
+    }
+
+    /// 选区覆盖到的那些行的行首（升序）。
+    ///
+    /// 选区尾正好落在下一行行首时不算那一行——那是「把上一行连换行一起选了」，
+    /// 带上它下次缩进会莫名多缩一行。空选区就按光标那一行算。
+    fn covered_starts(text: &str, a: usize, b: usize) -> Vec<usize> {
+        let (lo, hi) = (a.min(b), a.max(b));
+        let probe = if hi > lo && hi == line_start_at(text, hi) {
+            hi - 1
+        } else {
+            hi
+        };
+        let until = line_start_at(text, probe);
+        let mut out = Vec::new();
+        let mut pos = line_start_at(text, lo);
+        while pos <= until {
+            out.push(pos);
+            match text[pos..].find('\n') {
+                Some(i) => pos += i + 1,
+                None => break,
+            }
+        }
+        out
+    }
+}
+
+/// 行首能脱掉多少：一个制表符，或最多四格空格。
+fn indent_cut(line: &str) -> usize {
+    match line.chars().next() {
+        Some('\t') => 1,
+        Some(' ') => line
+            .bytes()
+            .take_while(|b| *b == b' ')
+            .count()
+            .min(INDENT_UNIT.len()),
+        _ => 0,
+    }
+}
+
+/// Tab：选区盖到的每一行行首补一段缩进，选区跟着一起变宽。
+fn indent_block(text: &str, a: usize, b: usize) -> Option<(String, usize, usize)> {
+    let mut edits = BlockEdits { items: Vec::new() };
+    for start in BlockEdits::covered_starts(text, a, b) {
+        edits.push(start, 0, INDENT_UNIT.to_string());
+    }
+    edits.finish(text, a, b)
+}
+
+/// Shift+Tab：每一行退一格缩进，本来就没缩进的行不动。整段都没得退就不动文本。
+fn outdent_block(text: &str, a: usize, b: usize) -> Option<(String, usize, usize)> {
+    let mut edits = BlockEdits { items: Vec::new() };
+    for start in BlockEdits::covered_starts(text, a, b) {
+        let cut = indent_cut(&text[start..]);
+        if cut > 0 {
+            edits.push(start, cut, String::new());
+        }
+    }
+    edits.finish(text, a, b)
+}
+
+/// 回车：先删掉选区，再换行并接上这一行原有的缩进。
+fn newline_keep_indent(text: &str, a: usize, b: usize) -> Option<(String, usize, usize)> {
+    let lo = a.min(b);
+    let hi = a.max(b);
+    let (start, end) = (line_start_at(text, lo), line_end_at(text, lo));
+    let mut insert = eol_at(text, lo).to_string();
+    insert.push_str(indent_of(&text[start..end]));
+    let mut edits = BlockEdits { items: Vec::new() };
+    edits.push(lo, hi - lo, insert);
+    edits.finish(text, a, b)
+}
+
+/// Ctrl+D：把选区盖到的那几行在原位下面再复制一份，光标停到新那份上。
+fn duplicate_lines(text: &str, a: usize, b: usize) -> Option<(String, usize, usize)> {
+    let starts = BlockEdits::covered_starts(text, a, b);
+    let from = *starts.first()?;
+    let (_, to) = line_span(text, *starts.last()?);
+    let mut insert = text[from..to].to_string();
+    if insert.is_empty() {
+        return None;
+    }
+    if !insert.ends_with('\n') {
+        // 复制的是没有换行结尾的最后一行：先给上面那条补上，别让两行粘成一行
+        insert = format!("{}{insert}", eol_at(text, from));
+    }
+    let out = format!("{}{insert}{}", &text[..to], &text[to..]);
+    // 复制出来的那一份才是现在的「当前行」，选区整体后移一段长度
+    let shift = insert.len();
+    let (na, nb) = (
+        (a + shift).min(out.len()),
+        (b + shift).min(out.len()),
+    );
+    Some((out, na, nb))
+}
+
+/// Alt+Shift+↑/↓：把选区盖到的整段和紧挨着它的那一行换个位置，选区跟着一起走。
+fn move_lines(text: &str, a: usize, b: usize, down: bool) -> Option<(String, usize, usize)> {
+    let starts = BlockEdits::covered_starts(text, a, b);
+    let from = *starts.first()?;
+    let (_, block_end) = line_span(text, *starts.last()?);
+    let eol = eol_at(text, from);
+    let block = line_body(&text[from..block_end]);
+
+    // 换行只在「原来那一段本来就有换行结尾」时补，末尾没有换行的文件继续保持没有
+    let (out, new_from) = if down {
+        if block_end >= text.len() {
+            return None;
+        }
+        let (ns, ne) = line_span(text, block_end);
+        let next = line_body(&text[ns..ne]);
+        let tail = if text[from..ne].ends_with('\n') { eol } else { "" };
+        (
+            format!(
+                "{}{next}{eol}{block}{tail}{}",
+                &text[..from],
+                &text[ne..],
+            ),
+            from + next.len() + eol.len(),
+        )
+    } else {
+        if from == 0 {
+            return None;
+        }
+        let (ns, _) = line_span(text, from - 1);
+        let prev = line_body(&text[ns..from]);
+        let tail = if text[ns..block_end].ends_with('\n') { eol } else { "" };
+        (
+            format!(
+                "{}{block}{eol}{prev}{tail}{}",
+                &text[..ns],
+                &text[block_end..],
+            ),
+            ns,
+        )
+    };
+    // 光标在这段里的横向位置不变，整段跟着搬
+    let off = |old: usize| (new_from + (old.min(block_end).max(from) - from)).min(out.len());
+    let (na, nb) = (off(a), off(b));
+    Some((out, na, nb))
+}
+
+/// 摘走一次按键，修饰键要完全对得上才认。
+///
+/// egui 的 `consume_key` 走的是「宽松吻合」：pattern 里的 Shift/Alt 只做下限，
+/// 所以 `NONE` 会连 Ctrl+Tab 一起认下，`ALT` 会连 Alt+Shift+↑ 一起认下。
+/// 放在正文里，按 Ctrl+Tab 就顺带把整段缩进了——这几个键得按原样比。
+fn take_key(i: &mut egui::InputState, mods: Modifiers, key: Key) -> bool {
+    let mut hit = false;
+    i.events.retain(|event| {
+        let same = matches!(
+            event,
+            egui::Event::Key { key: k, pressed: true, modifiers: m, .. }
+                if *k == key && m.matches_exact(mods)
+        );
+        hit |= same;
+        !same
+    });
+    hit
+}
+
+/// 编辑器自己认下的那几种键。
+///
+/// Tab 和回车属于打字这一层，进了可配置快捷键表反而会在单行输入框里把键吃掉，所以
+/// 留在编辑器里写死；整行上下移动走 `keymap`（`Alt+Shift+↑/↓`），命中后排进
+/// `OpenFile::pending_block`，用户想换键在快捷键设置里改。
+fn block_key(ui: &mut Ui) -> Option<BlockCmd> {
+    ui.input_mut(|i| {
+        [
+            (BlockCmd::Indent, take_key(i, Modifiers::NONE, Key::Tab)),
+            (BlockCmd::Outdent, take_key(i, Modifiers::SHIFT, Key::Tab)),
+            (BlockCmd::Newline, take_key(i, Modifiers::NONE, Key::Enter)),
+            (BlockCmd::Duplicate, take_key(i, Modifiers::CTRL, Key::D)),
+        ]
+        .into_iter()
+        .find_map(|(cmd, hit)| hit.then_some(cmd))
+    })
+}
+
+/// 摘走跨行块编辑的按键，并在编辑器确实拿到焦点时才动手。
+///
+/// 顺序和查找框一样：必须在 `ui.add(TextEdit)` 之前。TextEdit 自己认 Tab（插一个
+/// 制表符）也认 Enter（插一个裸换行），晚一步正文就已经被它改过了。
+fn block_keys(ui: &mut Ui, file: &mut OpenFile, edit_id: egui::Id) -> bool {
+    // 快捷键层排来的动作当场取走：正文没聚焦时这一击就该作废，
+    // 攒到下一帧会变成「焦点一回正文就莫名动了整段」。
+    let queued = file.pending_block.take();
+    // 先确认有 state：首帧 TextEdit 还没写过状态，那时把键摘走等于吞掉一次按键
+    let Some(range) = TextEdit::load_state(ui.ctx(), edit_id)
+        .and_then(|state| state.cursor.char_range())
+    else {
+        return false;
+    };
+    if !ui.memory(|m| m.has_focus(edit_id)) {
+        return false;
+    }
+    let Some(cmd) = queued.or_else(|| block_key(ui)) else {
+        return false;
+    };
+    // 输入法组字途中这几个键是给输入法用的（选候选、确认）。摘走是为了不让 TextEdit
+    // 顺手往正文里插个制表符，但块编辑本身这一帧不做。
+    if crate::ime::composing(ui) {
+        return false;
+    }
+
+    // 光标位置在 egui 那边数的是字符，正文切片要的是字节
+    let anchor = char_to_byte(&file.text, range.secondary.index.0);
+    let primary = char_to_byte(&file.text, range.primary.index.0);
+    let text = &file.text;
+    let done = match cmd {
+        BlockCmd::Indent => indent_block(text, anchor, primary),
+        BlockCmd::Outdent => outdent_block(text, anchor, primary),
+        BlockCmd::Newline => newline_keep_indent(text, anchor, primary),
+        BlockCmd::Duplicate => duplicate_lines(text, anchor, primary),
+        BlockCmd::Up => move_lines(text, anchor, primary, false),
+        BlockCmd::Down => move_lines(text, anchor, primary, true),
+    };
+    match done {
+        Some((next, a, b)) => {
+            apply_block(ui, file, edit_id, next, a, b);
+            true
+        }
+        // 键已经摘走了：文件边缘处的 Alt+Shift+↑ 不该顺手变成别的什么
+        None => false,
+    }
+}
+
+/// 一次跨行块编辑。
+///
+/// 前四种是编辑器自己认的键，后两种由 `app.rs` 从快捷键表排过来（见
+/// [`OpenFile::pending_block`]）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BlockCmd {
+    Indent,
+    Outdent,
+    Newline,
+    Duplicate,
+    Up,
+    Down,
+}
+
+/// 把一次跨行编辑落到正文和 TextEdit 状态上。
+///
+/// 只写光标，不走 `pending_jump`：那条会把视图滚到目标行，而块编辑完光标本来就在
+/// 结果处，滚一下只是白抖一下（`apply_edit` 走那条是因为外部插入点在别处）。
+fn apply_block(
+    ui: &mut Ui,
+    file: &mut OpenFile,
+    edit_id: egui::Id,
+    text: String,
+    anchor: usize,
+    primary: usize,
+) {
+    file.text = text;
+    file.reindex();
+    file.refresh_dirty();
+    let anchor = anchor.min(file.text.len());
+    let primary = primary.min(file.text.len());
+    let chars = |byte: usize| byte_to_char_index(&file.text, byte);
+
+    file.caret_byte = primary;
+    let (line, col) = char_index_to_pos(&file.text, chars(primary));
+    file.line = line;
+    file.col = col;
+    // 选区同步给外面用：`Ctrl+F` 预填、`Ctrl+Enter` 取执行范围都读它
+    if anchor == primary {
+        file.selection.clear();
+        file.selection_range = None;
+    } else {
+        let (lo, hi) = (anchor.min(primary), anchor.max(primary));
+        file.selection = file.text[lo..hi].to_string();
+        file.selection_range = Some((lo, hi));
+    }
+
+    if let Some(mut state) = TextEdit::load_state(ui.ctx(), edit_id) {
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                CCursor::new(chars(primary)),
+                CCursor::new(chars(anchor)),
+            )));
+        state.store(ui.ctx(), edit_id);
+    }
+    // 块编辑是按一整段线性文本改的，和列块那套矩形口径对不上；退出去重选更干净
+    file.column = None;
+}
+
+// ---------------------------------------------------------------------------
+// 列块：Notepad++ 式的矩形选区，一次编辑同时落到覆盖的每一行
+// ---------------------------------------------------------------------------
+
+/// 一个字符占几个显示格。口径和 `append_piece` 的补白一致：双宽两格，其余一格。
+fn cell_of(ch: char) -> usize {
+    if is_wide(ch) {
+        2
+    } else {
+        1
+    }
+}
+
+fn cells_of(text: &str) -> usize {
+    text.chars().map(cell_of).sum()
+}
+
+/// 字节位置 -> 在这一行里的显示列。
+fn cell_at_byte(line: &str, byte: usize) -> usize {
+    cells_of(&line[..snap_down(line, byte)])
+}
+
+/// 显示列 -> 区间的右边界；列落在字符中间时往后贴。
+fn byte_at_cell(line: &str, cell: usize) -> usize {
+    let mut used = 0usize;
+    for (i, ch) in line.char_indices() {
+        let w = cell_of(ch);
+        if cell <= used {
+            return i;
+        }
+        if cell < used + w {
+            return i + ch.len_utf8();
+        }
+        used += w;
+    }
+    line.len()
+}
+
+/// 显示列 -> 区间的左边界；列落在字符中间时往前贴。
+///
+/// 左右各贴一边，中间那个双宽字符就整个被圈进来：只按一种贴法的话，切中文列块
+/// 会切出空区间（`byte_at_cell(1) == byte_at_cell(2)`），删不下去也画不出来。
+fn byte_before_cell(line: &str, cell: usize) -> usize {
+    let mut used = 0usize;
+    for (i, ch) in line.char_indices() {
+        let w = cell_of(ch);
+        if cell < used + w {
+            return i;
+        }
+        used += w;
+    }
+    line.len()
+}
+
+/// 第 `i` 行的正文（不含行尾换行）。
+fn line_slice<'a>(text: &'a str, line_starts: &[usize], i: usize) -> &'a str {
+    let Some(&start) = line_starts.get(i) else {
+        return "";
+    };
+    let end = line_starts.get(i + 1).copied().unwrap_or(text.len());
+    text[start..end].trim_end_matches(['\r', '\n'])
+}
+
+/// 字节位置 -> 行号（0 基）。
+fn line_of(line_starts: &[usize], byte: usize) -> usize {
+    match line_starts.binary_search(&byte) {
+        Ok(i) => i,
+        Err(i) => i.saturating_sub(1),
+    }
+}
+
+/// 列块里的一次编辑。
+#[derive(Clone, Copy)]
+enum ColumnOp<'a> {
+    /// 打字、粘贴、输入法上屏
+    Insert(&'a str),
+    /// 剪切：只删圈住的那一段，竖线状态下什么都不删
+    Cut,
+    /// 退格：有区间就删区间，没有就删左边那一格
+    Backspace,
+    /// `Delete`：同上，没有区间时删右边那一格
+    Delete,
+}
+
+/// Notepad++ 式的列块：矩形选区 + 每行一个插入点。
+///
+/// 之所以自己记一份而不是问 TextEdit：egui 的 `CCursorRange` 只有 primary、
+/// secondary 两个下标，天生是一根光标，摆不出「四行同时打字」。这里改成记住
+/// 一个矩形，每一击按行拆开自己分发，光标那根竖线仍然只画在焦点行上。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColumnBlock {
+    /// 覆盖的逻辑行，闭区间（0 基）
+    lines: (usize, usize),
+    /// 覆盖的显示列，半开区间 `[起, 止)`；相等就表示只剩一条竖线
+    cells: (usize, usize),
+    /// 行列显示、光标绘制以这一行为准
+    focus_line: usize,
+    /// 建块时光标的字符下标。TextEdit 报回来的 primary 一旦不等于它，
+    /// 说明用户改用别的方式挪了光标（点击、方向键、回车），列块当场作废。
+    caret_char: usize,
+}
+
+impl ColumnBlock {
+    /// 把一次线性选区折成矩形：两端各当一个角，行、列都取并集。
+    ///
+    /// 至少跨两行才算列块——单行的矩形和普通选区一模一样，留着它只会让打字
+    /// 绕远路。选区尾正好落在下一行行首时不算那一行（同 `BlockEdits::covered_starts`）。
+    fn folded(text: &str, line_starts: &[usize], anchor: usize, primary: usize) -> Option<Self> {
+        let (lo, hi) = (anchor.min(primary), anchor.max(primary));
+        if lo == hi {
+            return None;
+        }
+        let probe = if hi == line_start_at(text, hi) { hi - 1 } else { hi };
+        let (la, lb) = (line_of(line_starts, lo), line_of(line_starts, probe));
+        if la == lb {
+            return None;
+        }
+        let ca = cell_at_byte(line_slice(text, line_starts, la), lo - line_starts[la]);
+        let cb = cell_at_byte(line_slice(text, line_starts, lb), probe - line_starts[lb]);
+        let (cells, lines) = ((ca.min(cb), ca.max(cb)), (la, lb));
+        // 光标跟着 primary 走，但必须夹回矩形里面：选区尾压在下一行行首时
+        // primary 落在第 3 行，列块只圈住前两行，那一行没得插入点
+        let fl = line_of(line_starts, primary).clamp(lines.0, lines.1);
+        let body = line_slice(text, line_starts, fl);
+        let cell =
+            cell_at_byte(body, primary.saturating_sub(line_starts[fl])).clamp(cells.0, cells.1);
+        let caret = line_starts[fl] + byte_at_cell(body, cell);
+        Some(Self {
+            lines,
+            cells,
+            focus_line: fl,
+            caret_char: byte_to_char_index(text, caret),
+        })
+    }
+
+    /// 列块在每一行上圈出的字节区间，`(起, 止)` 升序；没有内容的行跳过。
+    fn spans(&self, text: &str, line_starts: &[usize]) -> Vec<(usize, usize)> {
+        self.row_ranges(text, line_starts, self.cells.0, self.cells.1)
+    }
+
+    /// 画底色用的区间。竖线状态（`cells` 相等）没有区间，就点亮右边那一格，
+    /// 到底了再点亮左边那一格：不然编辑到一半屏幕上什么都不剩。
+    fn paint_spans(&self, text: &str, line_starts: &[usize]) -> Vec<(usize, usize)> {
+        if self.cells.0 != self.cells.1 {
+            return self.spans(text, line_starts);
+        }
+        let at = self.cells.0;
+        let mut out = Vec::new();
+        for i in self.lines.0..=self.last_line(line_starts) {
+            let start = line_starts[i];
+            let body = line_slice(text, line_starts, i);
+            let here = byte_at_cell(body, at);
+            let (a, b) = if here < body.len() {
+                (here, byte_at_cell(body, at + 1))
+            } else {
+                (byte_before_cell(body, at.saturating_sub(1)), here)
+            };
+            if b > a {
+                out.push((start + a, start + b));
+            }
+        }
+        out
+    }
+
+    fn last_line(&self, line_starts: &[usize]) -> usize {
+        self.lines.1.min(line_starts.len().saturating_sub(1))
+    }
+
+    fn row_ranges(
+        &self,
+        text: &str,
+        line_starts: &[usize],
+        from: usize,
+        to: usize,
+    ) -> Vec<(usize, usize)> {
+        (self.lines.0..=self.last_line(line_starts))
+            .filter_map(|i| {
+                let body = line_slice(text, line_starts, i);
+                let (a, b) = (
+                    byte_before_cell(body, from),
+                    byte_at_cell(body, to.max(from)),
+                );
+                (b > a).then(|| (line_starts[i] + a, line_starts[i] + b))
+            })
+            .collect()
+    }
+}
+
+/// 把一次编辑按行铺到列块上，返回新正文和新块。
+///
+/// 比列块起点还短的行先补空格顶到那一列：不补的话这些行的内容会贴到行尾，
+/// 一下错开好几格，而列块要的就是对齐。删除不补（没东西可删就跳过那一行）。
+/// 编辑完矩形收成一条竖线，停在改完的位置，接着敲第二下就在竖线上继续。
+fn column_edit(
+    text: &str,
+    line_starts: &[usize],
+    block: &ColumnBlock,
+    op: ColumnOp<'_>,
+) -> Option<(String, ColumnBlock)> {
+    let (from, to) = if block.cells.1 > block.cells.0 {
+        block.cells
+    } else {
+        match op {
+            ColumnOp::Insert(_) | ColumnOp::Cut => block.cells,
+            ColumnOp::Backspace => (block.cells.0.saturating_sub(1), block.cells.0),
+            ColumnOp::Delete => (block.cells.0, block.cells.0 + 1),
+        }
+    };
+    let piece = match op {
+        ColumnOp::Insert(s) => s,
+        _ => "",
+    };
+
+    let mut edits = BlockEdits { items: Vec::new() };
+    for i in block.lines.0..=block.last_line(line_starts) {
+        let body = line_slice(text, line_starts, i);
+        let (a, b) = (byte_before_cell(body, from), byte_at_cell(body, to));
+        let pad = if piece.is_empty() {
+            0
+        } else {
+            from.saturating_sub(cells_of(body))
+        };
+        // 竖线状态下 a==b 是常态（那是纯插入，不是删除），只有「既没得删又没得补」才跳过
+        if piece.is_empty() && a == b {
+            continue;
+        }
+        let insert = if pad == 0 {
+            piece.to_string()
+        } else {
+            format!("{}{piece}", " ".repeat(pad))
+        };
+        edits.push(line_starts[i] + a, b - a, insert);
+    }
+    if edits.items.is_empty() {
+        return None;
+    }
+
+    let out = edits.render(text);
+    let starts = compute_line_offsets(&out);
+    let caret = edits
+        .map(char_to_byte(text, block.caret_char))
+        .min(out.len());
+    let fl = block.focus_line.min(starts.len().saturating_sub(1));
+    let body = line_slice(&out, &starts, fl);
+    let cell = cell_at_byte(body, caret.saturating_sub(starts[fl]));
+    let mut next = *block;
+    next.focus_line = fl;
+    next.cells = (cell, cell);
+    next.caret_char = byte_to_char_index(&out, caret);
+    Some((out, next))
+}
+
+/// 列块模式下这一帧摘到的输入。
+#[derive(Default)]
+struct ColumnInput {
+    /// 打字、粘贴、输入法上屏拼起来的一段
+    text: String,
+    backspaces: usize,
+    deletes: usize,
+    /// `Ctrl+C` / `Ctrl+X`，剪贴板里放的是逐行拆出来的块内容
+    copy: bool,
+    cut: bool,
+    /// 输入法这一帧在组字（有非空 preedit）
+    composing: bool,
+}
+
+/// 摘走列块该接的输入。带换行的粘贴、组字中的输入法整段留给 TextEdit，不收。
+///
+/// 摘事件这件事必须赶在 `ui.add(TextEdit)` 之前：晚一步 egui 已经按它那一根光标
+/// 改过正文了，等于「只改了焦点行」——正是列块要避免的错位。
+/// 换行会把矩形打散（每行插进去一个换行，块覆盖的行数立刻对不上），preedit 那串
+/// 拼音和配套的退格都是输入法在用，摘走等于吞掉用户敲的第一下——这两种当场退出列块。
+fn take_column_input(ui: &mut Ui) -> ColumnInput {
+    let mut got = ColumnInput::default();
+    let (multiline, composing) = ui.input(|i| {
+        i.events.iter().fold((false, false), |acc, ev| match ev {
+            egui::Event::Paste(s) => (acc.0 || s.contains(['\n', '\r']), acc.1),
+            egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
+                (acc.0, acc.1 || !text.is_empty())
+            }
+            _ => acc,
+        })
+    });
+    got.composing = composing;
+    if multiline || composing {
+        return got;
+    }
+    ui.input_mut(|i| {
+        i.events.retain(|ev| match ev {
+            egui::Event::Text(s) => {
+                let mine = s.chars().all(|c| !c.is_control() || c == '\t');
+                if mine {
+                    got.text.push_str(s);
+                }
+                !mine
+            }
+            egui::Event::Paste(s) => {
+                got.text.push_str(s);
+                false
+            }
+            egui::Event::Ime(egui::ImeEvent::Commit(s)) => {
+                got.text.push_str(s);
+                false
+            }
+            egui::Event::Key {
+                key: k @ (Key::Backspace | Key::Delete),
+                pressed: true,
+                modifiers,
+                ..
+            } if modifiers.matches_exact(Modifiers::NONE)
+                || modifiers.matches_exact(Modifiers::SHIFT)
+                || modifiers.matches_exact(Modifiers::COMMAND) =>
+            {
+                if *k == Key::Backspace {
+                    got.backspaces += 1;
+                } else {
+                    got.deletes += 1;
+                }
+                false
+            }
+            _ => true,
+        });
+    });
+    // 复制/剪切要完全对得上修饰键，别让 Ctrl+Alt+C 之类误触
+    ui.input_mut(|i| {
+        got.copy = take_key(i, Modifiers::COMMAND, Key::C);
+        got.cut = take_key(i, Modifiers::COMMAND, Key::X);
+    });
+    got
+}
+
+/// 这一帧有没有按 Esc（不带任何修饰键）。
+fn esc_pressed(ui: &Ui) -> bool {
+    ui.input(|i| {
+        i.events.iter().any(|ev| {
+            matches!(
+                ev,
+                egui::Event::Key {
+                    key: Key::Escape,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.matches_exact(Modifiers::NONE)
+            )
+        })
+    })
+}
+
+/// 列块每帧的入口：先看块还成不成立，再把这一帧的输入按行分发下去。
+/// 返回是否改动了正文。
+fn column_keys(ui: &mut Ui, file: &mut OpenFile, edit_id: egui::Id) -> bool {
+    // 快捷键排下来的「把选区折成列块」：当场取走，攒到下一帧会变成
+    // 「焦点一回来莫名多出个矩形」
+    if std::mem::take(&mut file.pending_column) {
+        return fold_column(ui, file, edit_id);
+    }
+    let Some(block) = file.column else {
+        return false;
+    };
+    // Esc 主动退出。这一步必须排在焦点判定之前：egui 的 `Memory::begin_pass` 看到
+    // 没带修饰键的 Esc 会先把焦点从正文摘掉，等这一帧跑到列块这儿已经查不到焦点了。
+    // 只读不吃事件——焦点可能正在终端里，那一下 Esc 是 vim 的。
+    if esc_pressed(ui) {
+        file.column = None;
+        return false;
+    }
+    // 焦点不在正文就别接了：这些键该归查找框、终端，而不是偷偷改文件
+    if !ui.memory(|m| m.has_focus(edit_id)) {
+        return false;
+    }
+    let range = TextEdit::load_state(ui.ctx(), edit_id).and_then(|s| s.cursor.char_range());
+    let Some(range) = range else {
+        file.column = None;
+        return false;
+    };
+    // primary 挪了或选区又长了，都说明这一击是 egui 自己接的（点击、拖拽、方向键、
+    // 全选），矩形当场作废，之后按普通选区走。
+    if range.primary.index.0 != block.caret_char || !range.is_empty() {
+        file.column = None;
+        return false;
+    }
+
+    let mut got = take_column_input(ui);
+    if got.composing {
+        file.column = None;
+        return false;
+    }
+    if got.copy && !got.cut {
+        let lines = column_text(&file.text, &file.line_offsets, &block);
+        ui.ctx().copy_text(lines);
+        ui.ctx().request_repaint();
+        return false;
+    }
+
+    let mut cur = block;
+    let mut edited = false;
+    for _ in 0..got.backspaces {
+        match column_edit(&file.text, &file.line_offsets, &cur, ColumnOp::Backspace) {
+            Some((text, next)) => {
+                apply_column(ui, file, edit_id, text, next);
+                cur = next;
+                edited = true;
+            }
+            None => break,
+        }
+    }
+    for _ in 0..got.deletes {
+        match column_edit(&file.text, &file.line_offsets, &cur, ColumnOp::Delete) {
+            Some((text, next)) => {
+                apply_column(ui, file, edit_id, text, next);
+                cur = next;
+                edited = true;
+            }
+            None => break,
+        }
+    }
+    if !got.text.is_empty() {
+        let text = std::mem::take(&mut got.text);
+        let op = ColumnOp::Insert(&text);
+        if let Some((out, next)) = column_edit(&file.text, &file.line_offsets, &cur, op) {
+            apply_column(ui, file, edit_id, out, next);
+            cur = next;
+            edited = true;
+        }
+    }
+    if got.cut {
+        let lines = column_text(&file.text, &file.line_offsets, &cur);
+        if !lines.is_empty() {
+            ui.ctx().copy_text(lines);
+            let op = ColumnOp::Cut;
+            if let Some((out, next)) = column_edit(&file.text, &file.line_offsets, &cur, op) {
+                apply_column(ui, file, edit_id, out, next);
+                edited = true;
+            }
+        }
+    }
+    if edited {
+        ui.ctx().request_repaint();
+    }
+    edited
+}
+
+/// 列块逐行拆出来的文本（复制用）。每行一段，用 `\n` 串起来。
+fn column_text(text: &str, line_starts: &[usize], block: &ColumnBlock) -> String {
+    let mut out = String::new();
+    for (i, (a, b)) in block
+        .spans(text, line_starts)
+        .into_iter()
+        .enumerate()
+    {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(&text[a..b]);
+    }
+    out
+}
+
+/// 把当前线性选区折成列块。不改正文，只把 egui 那头的选区压回一根光标。
+///
+/// 压回是必要的：留着线性选区，一是屏幕上是「整段」的蓝底而不是矩形，
+/// 二是下一击会被 TextEdit 当成替换选区整段删掉。
+fn fold_column(ui: &mut Ui, file: &mut OpenFile, edit_id: egui::Id) -> bool {
+    let Some(range) = TextEdit::load_state(ui.ctx(), edit_id).and_then(|s| s.cursor.char_range())
+    else {
+        return false;
+    };
+    if !ui.memory(|m| m.has_focus(edit_id)) {
+        return false;
+    }
+    let anchor = char_to_byte(&file.text, range.secondary.index.0);
+    let primary = char_to_byte(&file.text, range.primary.index.0);
+    let Some(block) = ColumnBlock::folded(&file.text, &file.line_offsets, anchor, primary) else {
+        return false;
+    };
+    file.column = Some(block);
+    if let Some(mut state) = TextEdit::load_state(ui.ctx(), edit_id) {
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(CCursor::new(
+                block.caret_char,
+            ))));
+        state.store(ui.ctx(), edit_id);
+    }
+    ui.ctx().request_repaint();
+    // 返回 false：正文一个字节都没动，别把干净文件标成已修改
+    false
+}
+
+/// 列块改完正文之后，把行、列、光标、TextEdit 状态一起对齐。
+fn apply_column(
+    ui: &mut Ui,
+    file: &mut OpenFile,
+    edit_id: egui::Id,
+    text: String,
+    block: ColumnBlock,
+) {
+    file.text = text;
+    file.reindex();
+    file.refresh_dirty();
+    file.column = Some(block);
+
+    let caret = char_to_byte(&file.text, block.caret_char).min(file.text.len());
+    file.caret_byte = caret;
+    let (line, col) = char_index_to_pos(&file.text, block.caret_char);
+    file.line = line;
+    file.col = col;
+    // 列块期间线性选区是不存在的：`Ctrl+F` 预填、`Ctrl+Enter` 取范围都按没选处理
+    file.selection.clear();
+    file.selection_range = None;
+
+    if let Some(mut state) = TextEdit::load_state(ui.ctx(), edit_id) {
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(CCursor::new(
+                block.caret_char,
+            ))));
+        state.store(ui.ctx(), edit_id);
+    }
 }
 
 pub struct EditorOutput {
@@ -400,6 +1324,15 @@ pub fn show(
         file.apply_edit(edit);
     }
 
+    let scroll_id = ui.make_persistent_id(("editor_scroll", pane, file.path.clone()));
+    let edit_id = ui.make_persistent_id(("editor_text", pane, file.path.clone()));
+
+    // 键盘上的跨行块编辑同样要在量行数之前落地，理由和上面的 pending_edit 一样。
+    // 列块排在它前面：列块生效时连 Tab 都算「往每行插一个制表符」，
+    // 晚一步就被 `block_keys` 拿去当成对焦点行缩进了。
+    let column_edited = column_keys(ui, file, edit_id);
+    let block_edited = block_keys(ui, file, edit_id);
+
     let line_count = file.line_count().max(1);
     let font_id = FontId::monospace(font_size);
     // 与 theme 保持一致的固定行高，避免中英文混排时行高抖动
@@ -446,9 +1379,32 @@ pub fn show(
     } else {
         Color32::from_rgba_unmultiplied(224, 82, 72, 78)
     };
+    // 列块敲过一下之后矩形收成一条竖线，没有区间可涂：用更淡的一档把每行的
+    // 插入点标出来，不然屏幕上只剩一根会闪的竖线，看不见别的行也在那里
+    let caret_col = if dark {
+        Color32::from_white_alpha(30)
+    } else {
+        Color32::from_black_alpha(24)
+    };
 
-    let scroll_id = ui.make_persistent_id(("editor_scroll", pane, file.path.clone()));
-    let edit_id = ui.make_persistent_id(("editor_text", pane, file.path.clone()));
+    // 列块的底色区间在这里算完带走：排版器只拿得到文本，问不到行列坐标。
+    // 文本在这一帧里不会再变（列块生效时输入全被摘走），按 `file.text` 算的
+    // 字节偏移和它排版的那份是同一份。
+    let column_segs: Vec<Seg> = file
+        .column
+        .map(|block| {
+            let bg = if block.cells.0 == block.cells.1 {
+                caret_col
+            } else {
+                ui.visuals().selection.bg_fill
+            };
+            block
+                .paint_spans(&file.text, &file.line_offsets)
+                .into_iter()
+                .map(|(a, b)| (a, b, bg))
+                .collect()
+        })
+        .unwrap_or_default();
 
     // 外部跳转：设置光标位置并滚动到对应行。
     // 注意首帧 TextEdit 还没有 state，此时不能把 pending_jump 丢掉，
@@ -545,8 +1501,10 @@ pub fn show(
                     let spans = hl.highlight(Some(&path), text);
                     // 报错的语句排在最前：`paint_overlay` 先到先得，
                     // 红底不能被查找 / 选词高亮盖掉——那条语句才是这一帧要人看的地方。
-                    let mut overlay: Vec<Seg> =
-                        sql_errors.iter().map(|(a, b)| (*a, *b, err_bg)).collect();
+                    // 列块排在最前：`paint_overlay` 先到先得，用户正在敲的那一片
+                    // 底色不能被报错红条、查找或选词盖掉。
+                    let mut overlay: Vec<Seg> = column_segs.clone();
+                    overlay.extend(sql_errors.iter().map(|(a, b)| (*a, *b, err_bg)));
                     overlay.extend(merge_overlay(
                         &matches,
                         current_match,
@@ -574,6 +1532,9 @@ pub fn show(
             let editor = TextEdit::multiline(&mut file.text)
                 .id(edit_id)
                 .code_editor()
+                // Tab 留在正文里用来缩进，不再被 egui 拿去切焦点。
+                // 默认是 `false`：那时 Tab 连 TextEdit 都进不去，只会跳到下一个控件。
+                .lock_focus(true)
                 .font(font_id.clone())
                 .desired_width(f32::INFINITY)
                 .desired_rows(line_count)
@@ -582,6 +1543,12 @@ pub fn show(
                 .layouter(&mut layouter);
 
             let response = ui.add(editor);
+
+            // 按住 Alt 拖选（Notepad++ 的习惯）：松手那一帧把这条线性选区折成矩形。
+            // 拖的途中不折：egui 每帧都拿它的按下点重算选区，写回去的竖线撑不过下一帧。
+            if response.drag_stopped() && ui.input(|i| i.modifiers.alt) {
+                fold_column(ui, file, edit_id);
+            }
 
             // 焦点只能在 TextEdit 自己 interact 之后再要。
             // 点顶栏「日志块」这类按钮时，这一帧既有鼠标点击、鼠标又不在正文上，
@@ -658,7 +1625,7 @@ pub fn show(
 
             (response.changed(), text_top)
         });
-        changed = out.inner.0;
+        changed = out.inner.0 || block_edited || column_edited;
 
         // 行号画在滚动区外面，可见范围得自己按视口算；clip 也收到视口那一格，
         // 不然最下面半行数字会印到横向滚动条上去。
@@ -1133,6 +2100,217 @@ pub fn cursor_text(file: &OpenFile) -> String {
 mod tests {
     use super::*;
 
+    /// 断言一次跨行块操作：改完的文本，加上选区两端各自落在哪儿。
+    /// 端点写成「它前面的那段文本」，比一串字节数好核对。
+    fn check_block(
+        op: impl Fn(&str, usize, usize) -> Option<(String, usize, usize)>,
+        text: &str,
+        a: usize,
+        b: usize,
+        want_text: &str,
+        want_a: &str,
+        want_b: &str,
+    ) {
+        let (out, na, nb) = op(text, a, b).expect("这一次操作该有改动");
+        assert_eq!(out, want_text, "正文");
+        assert_eq!(&out[..na], want_a, "选区起点");
+        assert_eq!(&out[..nb], want_b, "选区终点");
+    }
+
+    #[test]
+    fn tab_indents_every_line_the_selection_touches() {
+        check_block(
+            indent_block,
+            "aaa\nbbb\nccc\n",
+            0,
+            "aaa\nbbb".len(),
+            "    aaa\n    bbb\nccc\n",
+            // 起点跟着缩进一起往后挪，圈住的还是原来那两行
+            "    ",
+            "    aaa\n    bbb",
+        );
+        // 空选区就按光标那一行算
+        check_block(
+            indent_block,
+            "aaa\nbbb\n",
+            5,
+            5,
+            "aaa\n    bbb\n",
+            "aaa\n    b",
+            "aaa\n    b",
+        );
+    }
+
+    /// 选到「aaa\\n」是连换行一起圈的，下一行没被碰到，不该跟着缩。
+    #[test]
+    fn a_selection_that_ends_on_a_new_line_leaves_that_line_out() {
+        check_block(
+            indent_block,
+            "aaa\nbbb\n",
+            0,
+            4,
+            "    aaa\nbbb\n",
+            "    ",
+            "    aaa\n",
+        );
+    }
+
+    #[test]
+    fn shift_tab_retreats_one_indent_unit_per_line() {
+        check_block(
+            outdent_block,
+            "      aaa\n   bbb\n",
+            0,
+            16,
+            "  aaa\nbbb\n",
+            "",
+            "  aaa\nbbb",
+        );
+        check_block(
+            outdent_block,
+            "\t\taaa\n",
+            0,
+            0,
+            "\taaa\n",
+            "",
+            "",
+        );
+        // 光标本来陷在空格堆里：退一格后贴到缩进尾部，不会留在正文中间
+        check_block(
+            outdent_block,
+            "    aaa\n",
+            2,
+            2,
+            "aaa\n",
+            "",
+            "",
+        );
+        assert_eq!(
+            outdent_block("aaa\nbbb\n", 0, 8),
+            None,
+            "没缩进可退就别动文本，更别把干净文件标成已修改"
+        );
+    }
+
+    #[test]
+    fn enter_repeats_the_indent_of_the_line_it_leaves() {
+        check_block(
+            newline_keep_indent,
+            "    aaa\n",
+            7,
+            7,
+            "    aaa\n    \n",
+            "    aaa\n    ",
+            "    aaa\n    ",
+        );
+        // CRLF 的文件续上 CRLF，别在同一个文件里混出两种行尾
+        check_block(
+            newline_keep_indent,
+            "aaa\r\n",
+            3,
+            3,
+            "aaa\r\n\r\n",
+            "aaa\r\n",
+            "aaa\r\n",
+        );
+        // 有选区时和普通回车一致：先删掉再换行
+        check_block(
+            newline_keep_indent,
+            "  abc\n",
+            2,
+            5,
+            "  \n  \n",
+            "  \n  ",
+            "  \n  ",
+        );
+    }
+
+    #[test]
+    fn ctrl_d_copies_the_lines_and_selects_the_copy() {
+        check_block(
+            duplicate_lines,
+            "aaa\nbbb\n",
+            5,
+            5,
+            "aaa\nbbb\nbbb\n",
+            "aaa\nbbb\nb",
+            "aaa\nbbb\nb",
+        );
+        check_block(
+            duplicate_lines,
+            "aaa\nbbb\n",
+            0,
+            4,
+            "aaa\naaa\nbbb\n",
+            "aaa\n",
+            "aaa\naaa\n",
+        );
+        // 末行没有换行结尾时，先给上面那条补一个，别让两行粘成一行
+        check_block(
+            duplicate_lines,
+            "aaa",
+            0,
+            0,
+            "aaa\naaa",
+            "aaa\n",
+            "aaa\n",
+        );
+    }
+
+    #[test]
+    fn shift_alt_arrows_swap_the_block_with_the_neighbouring_line() {
+        let down = |t: &str, a: usize, b: usize| move_lines(t, a, b, true);
+        let up = |t: &str, a: usize, b: usize| move_lines(t, a, b, false);
+        check_block(
+            down,
+            "aaa\nbbb\nccc\n",
+            5,
+            5,
+            "aaa\nccc\nbbb\n",
+            "aaa\nccc\nb",
+            "aaa\nccc\nb",
+        );
+        check_block(
+            up,
+            "aaa\nbbb\nccc\n",
+            5,
+            5,
+            "bbb\naaa\nccc\n",
+            "b",
+            "b",
+        );
+        // 整段一起走，选区还留在这段上
+        check_block(
+            down,
+            "aaa\nbbb\nccc\n",
+            0,
+            "aaa\nbbb\n".len(),
+            "ccc\naaa\nbbb\n",
+            "ccc\n",
+            "ccc\naaa\nbbb\n",
+        );
+        assert_eq!(move_lines("aaa\n", 0, 0, false), None, "第一行没法再往上");
+        assert_eq!(
+            move_lines("aaa\nbbb\n", 5, 5, true),
+            None,
+            "最后一行没法再往下"
+        );
+    }
+
+    /// 换行符不统一的一段整体下移，事后每行还得是各自一行。
+    #[test]
+    fn a_block_move_falls_back_to_the_file_newline() {
+        check_block(
+            |t, a, b| move_lines(t, a, b, true),
+            "aaa\r\nbbb",
+            0,
+            0,
+            "bbb\r\naaa",
+            "bbb\r\n",
+            "bbb\r\n",
+        );
+    }
+
     /// 块头从 `[待执行]` 回写成 `[失败]` 会让正文整体前移几个字节，
     /// 红底要跟着挪；盖在改动里的那条说的是老句子，留着只会指错地方。
     #[test]
@@ -1297,6 +2475,166 @@ mod tests {
                 (4, 7, Color32::GREEN),
                 (4, 7, Color32::BLUE),
             ]
+        );
+    }
+
+    /// 手工摆一个列块：`caret` 给字节位置，换算成 egui 那边数的字符下标。
+    fn block_at(
+        text: &str,
+        lines: (usize, usize),
+        cells: (usize, usize),
+        focus: usize,
+        caret: usize,
+    ) -> ColumnBlock {
+        ColumnBlock {
+            lines,
+            cells,
+            focus_line: focus,
+            caret_char: byte_to_char_index(text, caret),
+        }
+    }
+
+    /// 断言一次列块编辑：改完的正文，加上收成的那条竖线停在第几列。
+    fn check_column(
+        text: &str,
+        block: &ColumnBlock,
+        op: ColumnOp<'_>,
+        want: &str,
+        want_cell: usize,
+    ) {
+        let (out, next) = column_edit(text, &compute_line_offsets(text), block, op)
+            .expect("这一次该有改动");
+        assert_eq!(out, want, "正文");
+        assert_eq!(next.cells, (want_cell, want_cell), "改完收成一条竖线");
+        assert_eq!(
+            next.lines, block.lines,
+            "列块覆盖的行数不该被一次插入改掉"
+        );
+    }
+
+    #[test]
+    fn column_cells_snap_to_whole_characters() {
+        // 中文一个字两格：列落在字中间时整个字划到区间外，永远不会劈成两半
+        let zh = "中文abc";
+        assert_eq!(cells_of(zh), 7);
+        assert_eq!(
+            (byte_before_cell(zh, 1), byte_at_cell(zh, 1)),
+            (0, 3),
+            "第 1 列卡在「中」里面：左贴到字头、右贴到字尾"
+        );
+        assert_eq!(
+            (byte_before_cell(zh, 3), byte_at_cell(zh, 3)),
+            (3, 6),
+            "第 3 列卡在「文」里面，一样整个字算它这边"
+        );
+        assert_eq!(byte_at_cell(zh, 99), zh.len(), "越界贴到行尾");
+        assert_eq!(byte_before_cell(zh, 0), 0);
+    }
+
+    #[test]
+    fn folding_needs_at_least_two_lines() {
+        let text = "aaa\nbbb\n";
+        let starts = compute_line_offsets(text);
+        assert!(
+            ColumnBlock::folded(text, &starts, 0, 2).is_none(),
+            "同一行之内的矩形和普通选区没区别，不折"
+        );
+        assert!(ColumnBlock::folded(text, &starts, 3, 3).is_none(), "空选区不折");
+        let block = ColumnBlock::folded(text, &starts, 0, 7).expect("跨两行就该折出来");
+        assert_eq!(block.lines, (0, 1));
+        assert_eq!(block.cells, (0, 3));
+        assert_eq!(block.focus_line, 1, "焦点行跟着光标那一端");
+        // 选到下一行的行首（8 正好是「ccc」开头）不算多圈一行，和缩进那条规矩一致
+        let text = "aaa\nbbb\nccc\n";
+        let edge = ColumnBlock::folded(text, &compute_line_offsets(text), 0, 8).expect("跨两行");
+        assert_eq!(edge.lines, (0, 1), "第三行没被圈进来");
+        assert_eq!(edge.cells, (0, 3));
+    }
+
+    #[test]
+    fn column_insert_hits_every_line_it_covers() {
+        let text = "aaa\nbbb\nccc\n";
+        let block = block_at(text, (0, 1), (0, 3), 1, 7);
+        check_column(text, &block, ColumnOp::Insert("X"), "X\nX\nccc\n", 1);
+        // 竖线状态接着敲第二下：还是每行一个插入点，列号往后走一格
+        let after = block_at("X\nX\nccc\n", (0, 1), (1, 1), 1, 3);
+        check_column("X\nX\nccc\n", &after, ColumnOp::Insert("Y"), "XY\nXY\nccc\n", 2);
+    }
+
+    #[test]
+    fn column_insert_pads_short_lines_to_the_same_column() {
+        // 「b」那一行不够三格：先补两个空格顶上去，几行才对得齐
+        let text = "aaa\nb\naaa\n";
+        let block = block_at(text, (0, 2), (3, 3), 1, 5);
+        let (out, next) = column_edit(
+            text,
+            &compute_line_offsets(text),
+            &block,
+            ColumnOp::Insert("X"),
+        )
+        .expect("该有改动");
+        assert_eq!(out, "aaaX\nb  X\naaaX\n");
+        assert_eq!(next.cells, (4, 4));
+        assert_eq!(
+            char_to_byte(&out, next.caret_char),
+            "aaaX\nb  X".len(),
+            "光标停在补完空格、插完字符的那一列"
+        );
+    }
+
+    #[test]
+    fn column_backspace_deletes_the_block_then_steps_left() {
+        let text = "aaa\nbbb\n";
+        let block = block_at(text, (0, 1), (0, 3), 1, 7);
+        check_column(text, &block, ColumnOp::Backspace, "\n\n", 0);
+        // 第 0 列没得再退：不动正文，键已经摘走了
+        let at_zero = block_at("\n\n", (0, 1), (0, 0), 1, 1);
+        assert!(
+            column_edit("\n\n", &compute_line_offsets("\n\n"), &at_zero, ColumnOp::Backspace)
+                .is_none(),
+            "顶到行首就退不出去"
+        );
+        // 竖线状态退左边那一格，两行一起退
+        let text = "aaa\nbbb\n";
+        let line = block_at(text, (0, 1), (3, 3), 0, 3);
+        check_column(text, &line, ColumnOp::Backspace, "aa\nbb\n", 2);
+        // Delete 反过来吃右边那一格
+        check_column(text, &block_at(text, (0, 1), (0, 0), 0, 0), ColumnOp::Delete, "aa\nbb\n", 0);
+    }
+
+    #[test]
+    fn column_edit_keeps_chinese_whole() {
+        // 中文一个字两格：圈住第 1~3 列正好盖住「中」「文」两个字，替换不能劈字
+        let text = "中文一\n英文二\n";
+        let block = block_at(text, (0, 1), (1, 3), 0, 3);
+        let (out, next) = column_edit(
+            text,
+            &compute_line_offsets(text),
+            &block,
+            ColumnOp::Insert("X"),
+        )
+        .expect("该有改动");
+        assert_eq!(out, "X一\nX二\n", "整字替换，不留半个汉字的乱码");
+        assert_eq!(next.cells, (1, 1), "X 占一格");
+    }
+
+    #[test]
+    fn column_copy_and_paint_spans_read_line_by_line() {
+        let text = "aaa\nbb\ncccc\n";
+        let block = block_at(text, (0, 2), (1, 3), 2, 12);
+        // 每行截 [1,3) 那一截，第二行不够长就给它能给的
+        assert_eq!(column_text(text, &compute_line_offsets(text), &block), "aa\nb\ncc");
+        // 竖线状态没有区间，点亮右边那一格，不然画不出「每行都有插入点」
+        let line = block_at(text, (0, 2), (1, 1), 2, 8);
+        assert_eq!(
+            line.paint_spans(text, &compute_line_offsets(text)),
+            vec![(1, 2), (5, 6), (8, 9)]
+        );
+        // 顶到行尾就点亮左边那一格
+        let tail = block_at("aa\nbb\n", (0, 1), (2, 2), 1, 5);
+        assert_eq!(
+            tail.paint_spans("aa\nbb\n", &compute_line_offsets("aa\nbb\n")),
+            vec![(1, 2), (4, 5)]
         );
     }
 }

@@ -4,7 +4,7 @@
 
 A Windows desktop editor written in **Rust + egui**. It does not have many features — it has the ones you use every day: file tree, terminal tabs that sit in the same strip as your file tabs, recursive split panes, journal blocks inside plain text files, SQL blocks that run against MySQL with the results sitting right under the text, cursor position back/forward, project-wide search, find and replace, syntax highlighting, and every keybinding is yours to change.
 
-**Current version** v0.8.2 | **Platform** Windows 10 / 11 x64 | **License** MIT
+**Current version** v0.8.3 | **Platform** Windows 10 / 11 x64 | **License** MIT
 
 The release package is a **single exe** (about 12 MB, 5.2 MB zipped). No .NET, no Electron, no runtime of any kind.
 
@@ -25,7 +25,7 @@ The release package is a **single exe** (about 12 MB, 5.2 MB zipped). No .NET, n
 
 | Feature | In one line | Details |
 |---|---|---|
-| Code editing | Line numbers, current-line highlight, syntect grammar highlighting; long lines either wrap or scroll sideways | [Editing](#editing) |
+| Code editing | Line numbers, current-line highlight, syntect grammar highlighting; long lines either wrap or scroll sideways; `Tab` / `Ctrl+D` / `Alt+Shift+↑↓` work on every line a selection touches; `Alt`+drag makes a Notepad++ column block that edits that column on all covered lines at once | [Editing](#editing) |
 | Terminals are tabs | Real PTYs via `portable-pty`, VT parsing via `alacritty_terminal`; every new terminal is one more tab beside your file tabs instead of a pane squeezing in next to the code, and each tab is a grid you can keep splitting — one shell per cell. Five shells are auto-detected, anything else (MSYS2, busybox) you add yourself | [Terminal](#terminal) |
 | Recursive split panes | The tmux / i3 binary pane tree — one for the editor, another inside every terminal tab. Split as deep as you like, default keys match Windows Terminal | [Split panes](#split-panes) |
 | Journal blocks | Task blocks written directly into ordinary text files, mixed with prose and versioned with git | [Journal blocks](#journal-blocks) |
@@ -64,7 +64,7 @@ Grab one of the packages from the [Releases](https://github.com/PBlueSky/easy-ed
 Both packages work: without `rg.exe`, project-wide search silently falls back to the built-in scanner — a bit slower on large repos. Each package ships with a matching `.sha256.txt`; verify it:
 
 ```powershell
-Get-FileHash .\EasyEditor-0.8.2-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\EasyEditor-0.8.3-windows-x64.zip -Algorithm SHA256
 ```
 
 ### Run from source
@@ -151,6 +151,39 @@ Long lines have two display modes, toggled by the **Wrap** toolbar button or `Al
 Jumping (project search, find/replace, journal back/forward, cursor history) scrolls to *the line* and leaves the horizontal position alone, so a jump never throws away your horizontal scroll offset.
 
 Font size uses `Ctrl` + `+` / `-` and changes only the editor and terminal text — it does not zoom the whole window.
+
+**Keys that work on the whole block, not just the caret.** Once the selection covers more than one line, the plain keys act on every line it touches:
+
+| Key | Multi-line selection | Caret only |
+|---|---|---|
+| `Tab` | Indent all touched lines by one unit (4 spaces) | Indent that line |
+| `Shift+Tab` | Remove one unit from each touched line; a line with no indent is left alone | Same, on the caret's line |
+| `Enter` | Replace the selection with a newline that carries the first line's indentation | Newline continuing the current line's indentation |
+| `Ctrl+D` | Duplicate the selected lines and keep the copy selected | Duplicate the caret's line, caret lands on the copy |
+| `Alt+Shift+↑` / `Alt+Shift+↓` | Swap the whole block with the line above / below | Same, for the caret's single line |
+
+After any of them the selection and the caret still cover the *result*, so pressing the same key again continues the operation instead of asking you to re-select. A selection ending exactly on the next line's first character counts as "the line above, newline included" and does not drag that next line in. `Tab` stays inside the body instead of jumping to the next widget (`lock_focus(true)` on the TextEdit), and all five keys yield to an in-progress IME composition — while you are picking candidates, `Tab` and `Enter` belong to the input method.
+
+Only the two moves are in the keybinding table (`F1` → Keybindings, 上移整行 / 下移整行). `Alt+↑ / ↓` was already taken by pane focus, which is why the chord carries an extra `Shift`; ownership goes to the *exact* chord, so the two never fight. `Tab`, `Shift+Tab`, `Enter` and `Ctrl+D` are deliberately not rebindable — they belong to typing, and giving them keybinding entries would swallow those keys in every single-line input box in the app.
+
+**Column block — edit several lines at the same column.** This is the Notepad++ rectangle, not multi-caret: one rectangular region is kept, and every edit lands on all the lines it covers at once. Two ways to make one:
+
+- **`Alt` + drag** across the lines you want. The rectangle is folded on the frame you release the button, from the two corners of the drag; while the button is still down you get egui's ordinary linear selection.
+- Select across lines any way you like, then press **`Ctrl+Alt+Shift+A`** to fold that selection into the rectangle it would have swept.
+
+The block is drawn as one highlighted span per line, so it stays correct under word wrap and over CJK. Columns are counted in *display cells* (`is_wide` = 2 cells), and the left edge snaps back / the right edge snaps forward, so a column cut through Chinese text always takes whole characters instead of splitting one. A tab counts as the single cell it is rather than the tab stop it reaches, so on tab-indented code the column is approximate — `Ctrl+Alt+Shift+A` on a selection still folds exactly what you selected.
+
+| Input | What happens on every line the block covers |
+|---|---|
+| typed character / `Ctrl+V` (single-line clipboard) | Inserted at the block's column; while the block is a rectangle, the span it covers is replaced first. A line shorter than that column is padded with spaces to reach it |
+| `Tab` | Inserts a real tab character at that column on each line (the multi-line `Tab` above is the one that adds 4 spaces) |
+| `Backspace` | With a rectangle: deletes the covered span on each line, then the block collapses to a caret column. With a caret column: deletes the column to its left |
+| `Delete` | Deletes the column to the right of the caret column on each line (the rectangle itself when one is selected) |
+| `Ctrl+C` / `Ctrl+X` | Copies / cuts the rectangle read line by line — the clipboard gets one line per row, not the whole linear selection |
+
+The block ends — and the keys go back to the normal editor — when you press `Esc`, move the caret any other way (click, drag, arrows, `Enter`, `Ctrl+D`, `Alt+Shift+↑/↓`, `Ctrl+A`), re-grow a linear selection, paste clipboard text that contains newlines, or start composing with an IME. The last two are handed to egui untouched rather than half-applied: a multi-line paste is a different operation, and no pinyin letter is ever eaten by a preedit that cancels the block.
+
+`Ctrl+Alt+Shift+A` is a normal rebindable action (labeled 选区折成列块 in `F1` → Keybindings); `Alt+drag` is a mouse gesture and takes no chord.
 
 ### Find and replace
 
@@ -454,7 +487,7 @@ The window is resizable from its bottom-right corner and stays where you drag it
 
 ### Default keybindings
 
-Everything below is the default and everything is rebindable in `F1`.
+Everything below is the default and everything is rebindable in `F1`. The typing-level keys the editor body claims for itself — `Tab`, `Shift+Tab`, `Enter`, `Ctrl+D` ([Editing](#editing)) — are not actions in this table and cannot be rebound. The same goes for what a live column block takes over (`Backspace`, `Delete`, `Ctrl+C`, `Ctrl+X` and plain typing): those are only claimed on the frames a rectangle is up, so they stay available to every other widget the rest of the time.
 
 | Key | Action |
 |---|---|
@@ -487,6 +520,8 @@ Everything below is the default and everything is rebindable in `F1`.
 | `Alt+← / ↑ / ↓ / →` | Focus the left / top / bottom / right pane |
 | `Ctrl+Shift+Tab` / `Ctrl+Alt+Shift+Tab` | Next / previous pane |
 | `Alt+Shift+F` | Format (JSON / XML, buffer only; a selection limits it to the selection) |
+| `Alt+Shift+↑` / `Alt+Shift+↓` | Move the caret's line — or the whole selected block — up / down |
+| `Ctrl+Alt+Shift+A` | Fold the current selection into a column block ([Editing](#editing)) — `Alt`+drag does the same without the keyboard |
 | `F1` | Keybinding settings |
 | `F12` | Screenshot, saved to `%APPDATA%\easy-editor\screenshot.bmp` |
 
@@ -633,7 +668,7 @@ cargo test -- --ignored --nocapture     # two tests that really spawn processes:
 mkdir -p dist/EasyEditor
 cp target/release/easy-editor.exe dist/EasyEditor/EasyEditor.exe   # keep it identical to the window title
 cp README.md README.zh-CN.md LICENSE dist/EasyEditor/
-powershell -NoProfile -Command "Compress-Archive -Path dist\EasyEditor -DestinationPath dist\EasyEditor-0.8.2-windows-x64.zip -Force"
+powershell -NoProfile -Command "Compress-Archive -Path dist\EasyEditor -DestinationPath dist\EasyEditor-0.8.3-windows-x64.zip -Force"
 ```
 
 For the `-with-rg` variant, drop `rg.exe` and `THIRD-PARTY-NOTICES.txt` into `dist\EasyEditor\` and compress again. Each package gets its own `.sha256.txt`.
@@ -667,6 +702,7 @@ The two icons cover different surfaces:
 - Large files rendered in read-only virtual mode (> 1 MB or > 20,000 lines) neither wrap nor scroll horizontally — widen the pane to see a long line. These files also refuse formatting.
 - Files over 16 MB are refused outright, with a message in the status bar.
 - CJK glyph widths depend on `unicode-width` plus Microsoft YaHei; switch fonts and the baseline alignment parameters (see [CJK baseline](#cjk-baseline)) probably need recomputing.
+- **A column block is not multi-caret.** There is still exactly one caret on screen ([why](#a-column-block-is-a-rectangle-we-maintain-not-an-egui-selection)); the rectangle decides *which lines* an edit fans out to, and every covered line takes the *same* step. Lines that differ — one already carrying the prefix you want to type — are padded to the same column rather than each handled on its own terms.
 - **MySQL is the only engine** that has a driver, and the sidebar tree speaks `SHOW DATABASES` / `SHOW TABLES`. The connection form has no TLS, SSH-tunnel or `init_connect` settings either, so what you get on the wire is whatever the `mysql` crate defaults to.
 - A statement is capped at 1000 rows and the dock at 10 results; the cap is labelled `（截断）` rather than hidden. `DELIMITER` blocks (stored procedures) are out of scope — the splitter cuts on `;`, so split those by hand.
 - Automatic execution only ever runs blocks marked `auto` **and** read-only; anything that writes needs a deliberate `Ctrl+Enter`.
@@ -874,6 +910,18 @@ The third trap was text from *behind* the window leaking into the results. The w
 So `format::format_span(full, range, path)` returns `(start, end, body)` and the caller replaces exactly that range. Two details are load-bearing. **Every index in this editor is a byte offset** — `caret_byte`, `selection_range`, `PendingEdit::range` — so peeling the whitespace a drag-selection drags along is `selected.len() - selected.trim_start().len()`, not a character count; count characters here and the splice lands in the middle of a CJK character the moment the note is written in Chinese (`span_cuts_multibyte_text_safely`). And the pretty-printed lines inherit the indentation of the line the selection sits on, because a block selected at column 4 has to *end* at column 4 too — but only when nothing but whitespace precedes it on that line; a selection in the middle of a line gets no indent bolted on, since continuing the indent there would knock the surrounding layout sideways.
 
 The file tree's "Format" deliberately takes the other scope. That menu item names a file, not a region, and the tab may well be sitting on a selection that has nothing to do with the request — silently formatting that instead of the file would be the worse kind of clever.
+
+### A column block is a rectangle we maintain, not an egui selection
+
+egui 0.37's `CCursorRange` holds exactly one caret (`primary`, plus a `secondary` used as the far end of a linear range), so a real multi-caret editor cannot be built on top of `TextEdit` without replacing the widget. Column editing instead keeps its own `ColumnBlock { lines, cells, focus_line, caret_char }` — a rectangle in *display cells* — and leaves egui's single caret parked at the block's editing position. That is what makes the geometry survive CJK: the left edge converts with `byte_before_cell` and the right with `byte_at_cell`, so a column slice that lands mid-way through a two-cell glyph takes the whole character (`byte_at_cell(1) == byte_at_cell(2)` under a single snap rule, which would cut an empty span and make a Chinese column undeletable). Splices go through the same `BlockEdits` bottom-up writer the multi-line keys use, and the overlay is painted from `paint_spans` onto the galley, which is why the highlight is right under word wrap without the model ever knowing about visual rows.
+
+Three egui behaviours decided the rest of the wiring:
+
+- **Keys have to be claimed before `ui.add(TextEdit)`.** `column_keys` runs ahead of the widget and removes events with *exact* modifiers (`take_key`), because `consume_key`/`matches_logically` treat extra `Shift`/`Alt` as a lower bound — that would let `Ctrl+Alt+C` fire a plain `Ctrl+C`.
+- **`Esc` cannot be gated on focus.** `Memory::begin_pass` clears `focused_widget` on an unmodified `Escape` before any widget gets to look at the event, so the exit check runs *ahead* of the `has_focus(edit_id)` test. It only inspects the events rather than consuming them, since the same `Esc` may belong to a terminal running vim.
+- **`Alt+drag` folds on release, not during the drag.** egui recomputes its linear selection from its own press origin every frame, so a rectangle written back mid-drag is overwritten by the next one. On `drag_stopped()` the two drag corners *are* the rectangle corners, so the conversion is exact. Note that `i.modifiers` only follows `ModifiersChanged` events — the copy carried by a `PointerButton` event never updates it — which is why the headless test has to send that event explicitly even though winit does it for free.
+
+The block deliberately releases control: an IME preedit is handed back to egui rather than cancelled by eating the pinyin letters, a clipboard payload containing newlines goes to the normal paste path, and any caret movement — click, arrow, `Enter`, `Ctrl+D` — drops the rectangle instead of trying to chase it.
 
 ## Contributing and license
 
