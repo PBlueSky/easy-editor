@@ -4,7 +4,7 @@
 
 一个用 **Rust + egui** 写的 Windows 桌面编辑器。功能不多，但每一样都能天天用：文件树、和文件页签排在同一条上的终端页签、递归分屏、文本内工作日志块、能连 MySQL 的 SQL 块（结果就摆在正文下面）、光标位置前后跳转、全局搜索、查找替换、语法高亮，快捷键全部可改。
 
-**当前版本** v0.8.3 ｜ **平台** Windows 10 / 11 x64 ｜ **许可** MIT
+**当前版本** v0.8.4 ｜ **平台** Windows 10 / 11 x64 ｜ **许可** MIT
 
 发布包是**单文件 exe**（约 12 MB，压缩后 5.2 MB），不需要 .NET、Electron 或任何运行时。
 
@@ -40,6 +40,7 @@
 | 打开任意位置的文件 | `Ctrl+Shift+O`（或顶栏 `打开文件`）选一个或几个文件，不在工作区里也行；工作区、索引、终端 cwd、已经开着的标签都不跟着动 | [#打开文件](#打开文件) |
 | 拖拽打开 | 从资源管理器把文件或文件夹拖到窗口上，松手前中间浮一句提示 | [#打开文件](#打开文件) |
 | `.txt` 文件关联 | 启动时把自己登记进 Windows 的「打开方式」和「默认应用」列表，双击文件带进来就直接打开 | [.txt 文件关联](#txt-文件关联) |
+| 双击落在已开的那扇窗口里 | 已经开着一扇窗口时，带文件路径的第二次启动把路径递过去就退出：双击十个笔记是十个页签，不是十扇窗口；不带路径启动仍另开一扇 | [打开文件](#打开文件) |
 | 选词高亮 | 鼠标选中一个词，全文所有相同词立刻标出来 | [#查找与替换](#查找与替换) |
 | JSON / XML 格式化 | 有选区就只排那一截，外面的注脚不用是合法 JSON；只改内存里的 buffer，`Ctrl+S` 才落盘 | [#格式化](#格式化) |
 | 中文输入法 | 新建对话框、编辑器正文、终端三处都能直接打拼音 | [#输入法](#输入法) |
@@ -64,7 +65,7 @@
 两个包都能用：没带 `rg.exe` 时全局搜索自动回退到内置扫描，只是大仓里慢一些。每个包旁边有同名 `.sha256.txt`，校验一下：
 
 ```powershell
-Get-FileHash .\EasyEditor-0.8.3-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\EasyEditor-0.8.4-windows-x64.zip -Algorithm SHA256
 ```
 
 ### 从源码跑
@@ -118,6 +119,8 @@ cargo run -- src\app.rs                 # 启动并打开某个文件
 保存写回的是文件自己的绝对路径，不会在工作区里冒出一个同名副本。
 
 从资源管理器双击 `.txt` 带进来的路径也按这条规矩走：只把这一个文件开成标签，不再拿它的父目录当工作区。否则每双击一个 Downloads 里的笔记，就等于把整个 Downloads 建成索引，还会顺手覆盖你原本想恢复的工作目录。
+
+**双击不再叠窗口。** 同一个 exe 已经有一扇窗口在跑时，带着文件路径启动的那一份会把路径递过去、自己退出——文件就开在你眼前那扇窗口的标签条上，窗口最小化了也会被拉回桌面。只有**带路径**的启动才交接：不带参数再开一次仍是另开一扇窗口，想并排开两份编辑器这条路一直留着。递不出去时也有退路：对面卡住、或者连第一帧都还没画完，等满一秒就作罢，由这一次启动自己开一扇窗口，而不是默默什么都不发生。不同目录里的两份 exe（比如 `target\release` 和装好的那份）互不相认，不会互相交接。
 
 **从资源管理器拖进来**也走这两条路，落在窗口哪儿都算（不分面板）：拖的是文件就照 `打开文件` 办——进标签条，工作区一点不动；拖的是文件夹就照 `打开文件夹` 办——换成那个工作区，清掉已开的标签，和点按钮时完全一致。一次混着两种，先认文件夹再开文件，反过来的话同批拖进来的文件会跟着旧标签一起被清掉；一次拖进好几个文件夹只认第一个。手还悬在窗口上方时，中间浮一句「松开打开 ×××」，多项只报数量，松手或拖出窗口这句就走。
 
@@ -543,13 +546,15 @@ Windows 上启动时会把自己登记成能打开 `.txt` 的程序，于是两�
 
 登记只写 `HKCU\Software\Classes`——当前用户、不需要管理员、不动机器级设置。它刻意**不**去抢默认处理器：那份值叫 `UserChoice`，由系统哈希保护。第三方程序算不出这个哈希，写错了也不只是白写——Windows 一旦发现哈希不对，会把整条关联判废，这个文件类型连图标和默认程序都留不住。所以「设为默认」这一下得你自己点，程序不会把你已经选好的东西悄悄换掉。
 
-这个行为由 `config.json` 里的 `txt_association` 控制（默认 `true`）。不想让这个 exe 出现在列表里就改成 `false`——典型场景是 `target\debug\` 下的开发构建，它下一次 `cargo clean` 就没了，却已经在「打开方式」里留了个指向空位的条目：
+调试版（debug）无条件跳过登记，开关也拦不住它——登记写进去的永远是「正在跑的这份 exe」的路径，而 debug 版是控制台子系统的可执行文件（`windows_subsystem = "windows"` 只作用在发布版上）：双击一个文件会先把 `target\debug\` 那份拉起来，把路径递过去再退出，而系统给控制台子系统的进程配一扇终端窗口（conhost 或 Windows Terminal），于是交接那约 200 毫秒里屏幕上会闪出这么一扇框子。发布版什么都没有：它压根没有控制台可分配。所以 `cargo run` 再也不会把资源管理器的入口改到调试版上，「打开方式」里留着的始终是你日常在用的那份。
+
+这个行为由 `config.json` 里的 `txt_association` 控制（默认 `true`）——不想让这个 exe 出现在列表里就改成 `false`：
 
 ```json
 { "txt_association": false }
 ```
 
-写进去的键都带自己的名字（`EasyEditor.txt`、`Applications\<exe 文件名>`、`Clients\TextEditor\EasyEditor`，外加 `RegisteredApplications` 里的一行），事后想清掉就是删这几处，和别的编辑器不共用任何一键。真建新键时会补一声 `SHChangeNotify(SHCNE_ASSOCCHANGED)`，所以右键菜单当场就有，不用等注销重登。双击打开也照预期工作：文件路径作为第一个参数递进来，EasyEditor 直接把它开成标签。这一步**不设工作区**——它的父目录不会被当成工作区、不会建索引，你上次恢复出来的工作目录也不会被顶掉（[原因](#打开文件)）。
+写进去的键都带自己的名字（`EasyEditor.txt`、`Applications\<exe 文件名>`、`Clients\TextEditor\EasyEditor`，外加 `RegisteredApplications` 里的一行），事后想清掉就是删这几处，和别的编辑器不共用任何一键。真建新键时会补一声 `SHChangeNotify(SHCNE_ASSOCCHANGED)`，所以右键菜单当场就有，不用等注销重登。双击打开也照预期工作：文件路径作为第一个参数递进来，EasyEditor 直接把它开成标签；已经开着一扇窗口时，这个页签就落在那扇窗口里（[交接](#打开文件)）。这一步**不设工作区**——它的父目录不会被当成工作区、不会建索引，你上次恢复出来的工作目录也不会被顶掉（[原因](#打开文件)）。
 
 ## 配置
 
@@ -587,6 +592,7 @@ Windows 上启动时会把自己登记成能打开 `.txt` 的程序，于是两�
 | `EASY_EDITOR_RG` | 指定 `rg.exe` 的完整路径。不设的话先在 PATH 里找，再找本程序同目录；都没有就用内置扫描 |
 | `EASY_EDITOR_SHOT=1` | 启动后自动截一张图（调试用） |
 | `EASY_EDITOR_VERIFY=<脚本>` | 启动后自动跑一段脚本并截图：`split` / `word` / `nav` / `enter` / `keys` / `findflow` / `insert` / `replace`（调试用，旧前缀 `CODE_EASY_*` 仍兼容） |
+| `EASY_EDITOR_NEW_WINDOW=1` | 就算旁边已经开着窗口，这一趟也自己开一扇（带着文件路径启动时同样生效；调试用，旧前缀 `CODE_EASY_*` 仍兼容） |
 
 ## 技术栈
 
@@ -611,7 +617,7 @@ Windows 上启动时会把自己登记成能打开 `.txt` 的程序，于是两�
 
 ## 代码结构
 
-约 26900 行 Rust，单个 binary crate，24 个源文件：
+约 32200 行 Rust，单个 binary crate，25 个源文件：
 
 | 文件 | 职责 |
 |---|---|
@@ -639,6 +645,7 @@ Windows 上启动时会把自己登记成能打开 `.txt` 的程序，于是两�
 | `src/ime.rs` | 输入法组字状态判断、锚点处理 |
 | `src/titlebar.rs` | 系统标题栏配色（仅 Windows） |
 | `src/assoc.rs` | `.txt` 关联：要写的注册表值先摊成一份纯数据清单（不动这台机器的注册表也能审），再交给一层很薄的 `advapi32` 调用写下去 |
+| `src/instance.rs` | 单实例交接（只在 Windows 上有意义）：用 mutex 认领谁是接收方、用一扇隐藏窗口把路径接过来、`draw` 每帧排空的收件箱；判定规则都留成纯函数，测试不必真开第二个进程 |
 
 ## 构建、测试与打包
 
@@ -646,7 +653,7 @@ Windows 上启动时会把自己登记成能打开 `.txt` 的程序，于是两�
 
 ```bash
 cargo check                             # 只做类型检查，最快
-cargo test                              # 361 个单元测试
+cargo test                              # 408 个单元测试
 cargo build                             # 调试构建 → target/debug/easy-editor.exe
 cargo build --release                   # 发布构建 → target/release/easy-editor.exe
 cargo clippy --all-targets              # 需要 rustup component add clippy
@@ -668,7 +675,7 @@ cargo test -- --ignored --nocapture     # 两条会真起进程：PTY 端到端 
 mkdir -p dist/EasyEditor
 cp target/release/easy-editor.exe dist/EasyEditor/EasyEditor.exe   # 和窗口标题保持一致
 cp README.md README.zh-CN.md LICENSE dist/EasyEditor/
-powershell -NoProfile -Command "Compress-Archive -Path dist\EasyEditor -DestinationPath dist\EasyEditor-0.8.3-windows-x64.zip -Force"
+powershell -NoProfile -Command "Compress-Archive -Path dist\EasyEditor -DestinationPath dist\EasyEditor-0.8.4-windows-x64.zip -Force"
 ```
 
 带 `rg.exe` 的那档把 `rg.exe` 和 `THIRD-PARTY-NOTICES.txt` 也放进 `dist\EasyEditor\` 再压一次，后缀写 `-with-rg`；两个包各配一份 `.sha256.txt`。
@@ -698,6 +705,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/render-icon.ps1
 
 - **只在 Windows 10 / 11 x64 上日常使用过。** 代码里 Windows 专属的部分（系统标题栏配色、exe 资源、控制台开关）都有 `#[cfg(windows)]` 包着，其他平台理论上能编译，但没人验证过。
 - **`.txt` 关联是登记，不是接管。** EasyEditor 会出现在「打开方式」和设置 → 默认应用里，但不会自己变成默认文本编辑器；Win10/11 上第三方程序也做不了这件事，`UserChoice` 有哈希保护（[原因](#txt-文件关联)）。
+- **双击落到哪扇窗口是按 exe、按登录会话分的，而且是尽力而为。** `target\release` 里那份和装到别处的互不相认，换一个 Windows 账户登录也各接各的。接收方卡住、或者连第一帧都还没画完时，递路径的那一份等满一秒就自己开一扇窗口——宁可多开一扇，不能让你双击完什么都没发生。想「每次都另开一扇」界面上没有开关，兜底是环境变量 `EASY_EDITOR_NEW_WINDOW=1`。
 - 终端的 shell 自动探测覆盖 PowerShell 7 / Windows PowerShell / cmd / Git Bash / WSL，探测不到就在设置窗口的「终端」分区里手填路径；这五种之外的 shell（MSYS2、busybox、装在别处的 git-bash）用「+ 新增自定义 shell」加一条。
 - 只读虚拟渲染的大文件（> 1 MB 或 > 20000 行）既不折行也不能横向滚动，长行要看全只能拖宽面板；这类文件也会拒绝格式化。
 - 超过 16 MB 的文件直接拒绝打开，状态栏给提示。
@@ -735,6 +743,18 @@ egui 那个矩形是按「基线 − 主字体 ascent」往下数一个行高画
 ### `.txt` 登记放在 `new`，不放在 `bootstrap`
 
 `bootstrap` 是无头测试构造应用走的那条路——它不碰 `eframe`，这也正是注册表写入必须留在 `EasyEditorApp::new` 里的原因：否则每跑一次 `cargo test`，就把 `target\debug\deps\` 下那个**测试二进制**登记成了这台机器的文本编辑器。`assoc::entries()` 把整份注册表计划摊成纯数据，于是它的形状（带空格的路径要整段引起来、`RegisteredApplications` 指的就是刚填过的那份 `Capabilities`、只报 `.txt`、一律不碰 `UserChoice`）由一组根本不打开注册表键的测试覆盖。
+
+### 交接靠一个 mutex、一扇隐藏窗口和一条 copy-data 消息
+
+双击 `.txt` 起的是**一个新进程**，资源管理器不知道你已经有几扇 EasyEditor 窗口，所以来的人得自己找一扇、把路径递过去。三段各有各的取舍：
+
+- **谁接收由一个命名 mutex 说了算。** `Local\EasyEditor.<指纹>` 用 `CreateMutexW` 建出来，句柄故意一直不关：这个进程还活着，后来者就拿 `ERROR_ALREADY_EXISTS`，知道家里有人。指纹取规范化后的 exe 路径做 FNV-1a——正因如此 `target\debug` 里那份不会替安装好的那份应答，名字写死就会把两者并成一个。`Local\` 把它圈在当前登录会话里，换用户登录各开各的。
+- **邮箱是一扇 message-only 窗口。** `CreateWindowExW` 的父亲传 `HWND_MESSAGE`，出来的窗口只为收消息存在：不进任务栏、不出现在 Alt+Tab，最要紧的是它不依赖标题。另一条路是去子类化 winit 那扇主窗口的窗口过程——等于把第二个 `WndProc` 挂到一个本 crate 并不拥有的窗口上；按标题找窗口也一样，标题哪天一改就断。
+- **路径装在 `WM_COPYDATA` 里过去。** 内核负责把这块内存搬过进程边界，于是没有共享内存要排版、没有协议要版本化，也没有一个这台机器上谁都连得上的端口。消息落在接收线程上，而它**不是** UI 线程，碰不得标签树：它只把路径塞进 `Inbox`、调一次 `Context::request_repaint`（闲着的 egui 一帧都不画，不催这一下就没人来接）、再请系统把主窗口从最小化里拉回来。
+
+剩下的都是「宁可显式失败」。`SendMessageTimeoutW` 带 `SMTO_ABORTIFHUNG`、上限 1 秒，卡住的主实例吞不掉这次双击——投递方等不到就自己开一扇窗口。`FindWindowExW` 要重试几百毫秒，因为主实例可能半秒前就抢到了 mutex，窗口却还没建出来。只有 mutex 的持有者才注册邮箱，所以不存在「两个候选该选哪个」。不带路径的启动更不交接：另开一扇窗口是有人故意要的。带着路径也想另开时，`EASY_EDITOR_NEW_WINDOW=1` 把整段交接跳过去——连 mutex 都不认领，这一份既不接收，也不参与后来双击的竞争。
+
+`SetForegroundWindow` 可能被系统直接拒——前台归谁由 shell 说了算。这时 Windows 自己把任务栏图标闪一下，动静刚好，应用不硬抢。`instance::listen` 和写注册表那件事一样放在 `EasyEditorApp::new` 里，不放 `bootstrap`：`cargo test` 不该在每个测试进程里留一条线程加一扇隐藏窗口。
 
 ### `request_focus` 会顺手打断输入法组字
 

@@ -13,6 +13,7 @@ use crate::filetree::{self, FileTree, TreeAction};
 use crate::find::FindState;
 use crate::format;
 use crate::ime;
+use crate::instance::{self, Inbox, Role};
 use crate::journal;
 use crate::keymap::{self, Keymap};
 use crate::nav::{CaretHistory, NavPoint};
@@ -347,6 +348,9 @@ pub struct EasyEditorApp {
     dark: bool,
     /// 主窗口的原生句柄，用来把系统标题栏刷成当前主题；无头测试里是 `None`
     hwnd: Option<isize>,
+    /// 别的实例递过来的文件路径（见 `instance` 模块）。接收线程只往里放，`draw` 每帧取空
+    /// 去开页签；无头测试直接往这里塞，省得真开一个第二进程。
+    inbox: Arc<Inbox>,
     /// 编辑器自动换行：开着长行折进面板，关着长行横向滚出去
     word_wrap: bool,
     /// 顶栏内容上一帧的高度（取整）。面板高度是照上一帧量的，换行后旧高度会把第二排裁掉
@@ -460,11 +464,14 @@ pub enum FormatScope {
 }
 
 impl EasyEditorApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, target: Option<PathBuf>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, target: Option<PathBuf>, role: Role) -> Self {
         let mut app = Self::bootstrap(&cc.egui_ctx, target);
         app.hwnd = native_hwnd(cc);
         titlebar::apply(app.hwnd, app.dark);
         app.register_txt_association();
+        // 只有抢到主实例的那一份才起接收线程：后开的实例递完路径就退出了，
+        // 挂个窗口在那儿只会让交接对象变得不确定。
+        instance::listen(role, app.inbox.clone(), &cc.egui_ctx, app.hwnd);
         app
     }
 
@@ -473,6 +480,12 @@ impl EasyEditorApp {
     /// 注册成这台机器的文本编辑器。
     fn register_txt_association(&mut self) {
         if !self.config.data.txt_association {
+            return;
+        }
+        // 调试版不登记：写进去的就是「当前这个 exe」的路径，而 `#![cfg_attr(not(debug_assertions),
+        // windows_subsystem = "windows")]` 只给发布版摘掉了控制台——双击落到调试版 exe 上，系统会先给
+        // 它配一扇终端窗口，交接成功、进程退出后那扇窗口才跟着没。日常用的发布版才该挂在「打开方式」里。
+        if cfg!(debug_assertions) {
             return;
         }
         let exe = match std::env::current_exe() {
@@ -545,6 +558,7 @@ impl EasyEditorApp {
             pending_ui_font: ui_font,
             dark,
             hwnd: None,
+            inbox: Inbox::new(),
             word_wrap,
             toolbar_h: 0,
             status: "Ctrl+O 打开文件夹 · Ctrl+P 快速打开 · Ctrl+` 终端".into(),
@@ -831,6 +845,21 @@ impl EasyEditorApp {
             self.status = format!("已打开 {}，另开 {opened} 个文件", dirs[0].display());
         } else if opened > 1 {
             self.status = format!("已打开 {opened} 个文件");
+        }
+    }
+
+    /// 别的实例交过来的路径：双击的 `.txt` 在这扇窗口里开成新页签，已经是页签的切过去。
+    /// 目录不当工作区处理——`open_workspace` 会清掉现有标签，为一个双击（甚至是手误）
+    /// 拆掉用户当前的现场不合适，那种情况交给 `open_file` 报一句「打开失败」。
+    fn open_handed_off(&mut self, paths: Vec<PathBuf>) {
+        let before = self.tabs.len();
+        for path in paths {
+            self.open_file(path, None);
+        }
+        // 和 `open_files_dialog` 同一套说法：单个文件留 `open_file` 自己那句「已打开 …」，
+        // 一批才补总数，否则状态栏只剩最后那条路径。
+        if self.tabs.len() - before > 1 {
+            self.status = format!("已打开 {} 个文件", self.tabs.len() - before);
         }
     }
 
@@ -5240,6 +5269,13 @@ impl EasyEditorApp {
         if self.want_open_files {
             self.want_open_files = false;
             self.open_files_dialog();
+        }
+
+        // 别的实例递过来的路径（资源管理器双击的落点）。接收线程塞完会催一帧，
+        // 所以这里不轮询也饿不着——但取空这件事必须留在 UI 线程做，`open_file` 要动标签树。
+        let handed_off = self.inbox.take();
+        if !handed_off.is_empty() {
+            self.open_handed_off(handed_off);
         }
 
         // 拖拽：`dropped_files` 每帧从 winit 那边一次性交过来，这一帧不处理就没了；
@@ -9729,6 +9765,65 @@ mod tests {
         assert_eq!(app.tabs[0].path, dir.join("note.txt"));
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 已经有一扇窗口在跑时，别的实例递过来的路径就在这扇窗口里开成页签：工作区不动、
+    /// 旧标签不丢；再双击同一个文件只是切回那一页，不叠第二层。
+    #[test]
+    fn a_handed_off_path_opens_a_tab_in_the_running_window() {
+        let (ctx, mut app, dir) = app_in_folder("easy-editor-app-handoff", "a\n");
+        let target = temp_dir("easy-editor-app-handoff-target");
+        let note = target.join("note.txt");
+        std::fs::write(&note, "from the other instance\n").unwrap();
+        app.open_file(dir.join("a.txt"), None);
+        let root_before = app.root.clone();
+
+        app.inbox.push(note.clone());
+        frame(&mut app, &ctx, vec![]);
+
+        assert_eq!(app.root, root_before, "交接一个文件却换了工作区");
+        assert_eq!(
+            app.tabs.len(),
+            2,
+            "递来的路径没开成页签：{}",
+            app.status
+        );
+        assert_eq!(app.tabs[1].text, "from the other instance\n");
+        assert!(app.status.contains("note.txt"), "状态栏没说开了什么：{}", app.status);
+
+        // 同一个文件再递一次：只切页签
+        app.inbox.push(note);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.tabs.len(), 2, "同一个文件被开了两遍");
+
+        // 取空之后不留尾巴：下一帧不该再动标签
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.tabs.len(), 2, "收件箱空了还在重开文件");
+
+        std::fs::remove_dir_all(&target).unwrap();
+    }
+
+    /// 递过来的是个文件夹时不换工作区：`open_workspace` 会清掉现有标签，
+    /// 为一个可能是手误的路径拆掉用户当前的现场说不过去。
+    #[test]
+    fn a_handed_off_folder_keeps_the_current_workspace_and_tabs() {
+        let (ctx, mut app, dir) = app_in_folder("easy-editor-app-handoff-folder", "a\n");
+        let other = temp_dir("easy-editor-app-handoff-other");
+        std::fs::write(other.join("b.txt"), "b\n").unwrap();
+        app.open_file(dir.join("a.txt"), None);
+
+        app.inbox.push(other.clone());
+        frame(&mut app, &ctx, vec![]);
+
+        assert_eq!(app.root, Some(dir.clone()), "递来一个文件夹就换了工作区");
+        assert_eq!(app.tabs.len(), 1, "递来一个文件夹却多开了页签");
+        assert!(
+            app.status.contains("失败"),
+            "没接住的路径该说一句：{}",
+            app.status
+        );
+
+        std::fs::remove_dir_all(&other).unwrap();
     }
 
     /// 从资源管理器拖一个文件到窗口上 = 走「打开文件」那条路：只进标签，工作区不动。

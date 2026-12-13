@@ -13,6 +13,7 @@ mod filetree;
 mod find;
 mod format;
 mod ime;
+mod instance;
 mod journal;
 mod keymap;
 mod nav;
@@ -30,6 +31,14 @@ mod titlebar;
 fn main() -> eframe::Result<()> {
     let target = std::env::args().nth(1).map(std::path::PathBuf::from);
 
+    // 单实例交接：这个 exe 已经有一扇窗口在跑、且这次是带着文件路径启动的（资源管理器
+    // 双击、命令行 `EasyEditor.exe note.txt`），路径就递给那扇窗口开成新页签，本进程收工。
+    // 不带路径的启动照旧自己开窗口——想同时开两份编辑器比对文件，这条路一直留着。
+    let role = instance::launch(target.as_deref());
+    if instance::ends_process(role) {
+        return Ok(());
+    }
+
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1400.0, 880.0])
@@ -45,7 +54,7 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "EasyEditor",
         options,
-        Box::new(move |cc| Ok(Box::new(app::EasyEditorApp::new(cc, target)))),
+        Box::new(move |cc| Ok(Box::new(app::EasyEditorApp::new(cc, target, role)))),
     )
 }
 
@@ -62,6 +71,22 @@ fn window_icon() -> eframe::egui::IconData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 交接成功是唯一「本进程不该开窗口」的情形。判定抽在 `instance::ends_process` 里，
+    /// 好让这条 `main` 早退的规矩有无头测试钉住：抢不到主实例、投递超时都得照常启动，
+    /// 宁多开一扇窗口也不能让用户双击了没反应。
+    #[test]
+    fn only_a_successful_hand_off_skips_the_window() {
+        assert!(instance::ends_process(instance::Role::HandedOff));
+        assert!(
+            !instance::ends_process(instance::Role::Primary),
+            "主实例自己就是那扇窗口"
+        );
+        assert!(
+            !instance::ends_process(instance::Role::OwnWindow),
+            "交不出去时不能静悄悄退出"
+        );
+    }
 
     /// 出过一档「图标只剩一半」：无头 Chrome 在 `--window-size=256` 下把整张画往右推、
     /// 右边裁掉，标题栏和任务栏拿到的就是那张半截图。现在 256 由 tools/make-ico.mjs

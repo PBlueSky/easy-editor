@@ -4,7 +4,7 @@
 
 A Windows desktop editor written in **Rust + egui**. It does not have many features — it has the ones you use every day: file tree, terminal tabs that sit in the same strip as your file tabs, recursive split panes, journal blocks inside plain text files, SQL blocks that run against MySQL with the results sitting right under the text, cursor position back/forward, project-wide search, find and replace, syntax highlighting, and every keybinding is yours to change.
 
-**Current version** v0.8.3 | **Platform** Windows 10 / 11 x64 | **License** MIT
+**Current version** v0.8.4 | **Platform** Windows 10 / 11 x64 | **License** MIT
 
 The release package is a **single exe** (about 12 MB, 5.2 MB zipped). No .NET, no Electron, no runtime of any kind.
 
@@ -40,6 +40,7 @@ The release package is a **single exe** (about 12 MB, 5.2 MB zipped). No .NET, n
 | Files from anywhere | `Ctrl+Shift+O` (or the toolbar `Open file`) picks one or many files, wherever they live; the workspace, the index, the terminal's cwd and your open tabs stay put | [Opening files](#opening-files) |
 | Drag and drop | Drag files or a folder in from Explorer; while your button is still down a hint floats in the middle of the window | [Opening files](#opening-files) |
 | `.txt` file association | Registers itself into the Windows "Open with" list and Settings → Default apps at start-up, and opens whatever file you double-clicked | [.txt file association](#txt-file-association) |
+| Double-clicks land in the window you already have | A second launch that carries a file path hands that path over and exits, so double-clicking ten notes gives you ten tabs rather than ten windows; launching with no file still opens a new window | [Opening files](#opening-files) |
 | Word occurrence highlight | Select a word with the mouse and every identical word in the file is marked immediately | [Find and replace](#find-and-replace) |
 | JSON / XML formatting | A selection is formatted on its own — prose around it never has to parse; edits the in-memory buffer only, nothing touches the disk until `Ctrl+S` | [Formatting](#formatting) |
 | East Asian input methods | Pinyin and Japanese work in the new-file dialog, the rename box, the editor body and the terminal | [Input methods](#input-methods) |
@@ -64,7 +65,7 @@ Grab one of the packages from the [Releases](https://github.com/PBlueSky/easy-ed
 Both packages work: without `rg.exe`, project-wide search silently falls back to the built-in scanner — a bit slower on large repos. Each package ships with a matching `.sha256.txt`; verify it:
 
 ```powershell
-Get-FileHash .\EasyEditor-0.8.3-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\EasyEditor-0.8.4-windows-x64.zip -Algorithm SHA256
 ```
 
 ### Run from source
@@ -118,6 +119,8 @@ Opening a file that lives outside the workspace **leaves the workspace completel
 Saving writes back to the file's own absolute path. No same-named copy appears inside the workspace.
 
 A `.txt` double-clicked in Explorer arrives as a command-line path and follows the same rule: that one file becomes a tab, and its parent folder is *not* promoted to workspace. Otherwise every double-click on a note in Downloads would index all of Downloads and clobber the working directory you were restoring (see [.txt file association](#txt-file-association)).
+
+**Double-clicking does not stack windows.** If an EasyEditor of the same exe is already running, a launch that carries a file path hands that path over and exits, so the file lands as one more tab in the window you already have — and that window comes back from the taskbar. Only a launch *with* a path is handed over: starting EasyEditor with no argument still opens its own window, which is how you put two files side by side. The hand-off gives up in about a second and always has a way out — if no window answers (the other instance is hung, or has not drawn its first frame yet), the launcher opens its own window rather than silently doing nothing. Two copies of the exe in different folders, say `target\release` and an installed one, are separate programs and never hand off to each other.
 
 **Dropping things from Explorer** walks those same two roads, and it does not matter where in the window you drop — panes are not targets. Files behave like `Open file`: they land in the tab strip and the workspace is left completely alone. A folder behaves like `Open folder`: it becomes the workspace, tabs and all, exactly as if you had clicked the button. Drop both kinds at once and the folder is settled first, so the files in the same batch are not swept away with the old tabs; several folders at once means the first one wins. While the button is still down, a hint floats in the middle of the window — `松开打开 <name>`, or just a count for a batch — and it disappears when you drop or drag out.
 
@@ -543,13 +546,15 @@ On Windows, start-up registers EasyEditor as a program that can open `.txt`, so 
 
 Registration writes `HKCU\Software\Classes` only — the current user, no administrator, no machine-wide change. What it deliberately does **not** do is claim the default handler: that lives in a `UserChoice` value the system protects with a hash. A third-party program cannot compute it, and writing a wrong one does not merely fail — Windows invalidates the whole association and the file type loses its icon and its default program. So picking EasyEditor as the default stays a click you make, and the app never overrides a choice you already made.
 
-The behaviour is switched by `txt_association` in `config.json` (default `true`). Set it to `false` if you would rather this exe did not appear in the list at all — for example a development build under `target\debug\`, which would otherwise offer Windows a path that disappears on the next `cargo clean`:
+A **debug** build skips registration entirely, whatever the switch says. Registration always names the exe that is running, and a debug exe is built as a console-subsystem binary (`windows_subsystem = "windows"` applies to release only): double-clicking a file would launch `target\debug\`, hand the path over, and exit — and because the system gives a console-subsystem process a terminal window (conhost or Windows Terminal), that window flashes on screen for the ~200 ms the hand-off takes. The release build shows nothing, because it has no console to allocate. So `cargo run` never repoints Explorer and the entry keeps naming the build you actually use.
+
+The behaviour is switched by `txt_association` in `config.json` (default `true`) — set it to `false` if you would rather this exe did not appear in the list at all:
 
 ```json
 { "txt_association": false }
 ```
 
-Every key it writes is under its own names (`EasyEditor.txt`, `Applications\<exe name>`, `Clients\TextEditor\EasyEditor`, one line in `RegisteredApplications`), so removing it afterwards is a matter of deleting those — and none of them is shared with another editor. A new key also gets one `SHChangeNotify(SHCNE_ASSOCCHANGED)` broadcast, which is why the entry shows up in the right-click menu right away instead of after the next sign-in. Double-clicking a file works the way you would expect: the path arrives as the first argument and EasyEditor opens that file as a tab. It does **not** promote the file's parent folder to the workspace — no re-index, and the working directory you were restoring survives (see [Opening files](#opening-files)).
+Every key it writes is under its own names (`EasyEditor.txt`, `Applications\<exe name>`, `Clients\TextEditor\EasyEditor`, one line in `RegisteredApplications`), so removing it afterwards is a matter of deleting those — and none of them is shared with another editor. A new key also gets one `SHChangeNotify(SHCNE_ASSOCCHANGED)` broadcast, which is why the entry shows up in the right-click menu right away instead of after the next sign-in. Double-clicking a file works the way you would expect: the path arrives as the first argument and EasyEditor opens that file as a tab. If a window is already open, that is the tab bar it lands in ([single hand-off](#opening-files)). It does **not** promote the file's parent folder to the workspace — no re-index, and the working directory you were restoring survives (see [Opening files](#opening-files)).
 
 ## Configuration
 
@@ -587,6 +592,7 @@ A zero-byte `config.json` counts as "nothing configured yet", not as damage — 
 | `EASY_EDITOR_RG` | Full path to `rg.exe`. Otherwise PATH is searched first, then the program's own directory; if neither has it, the built-in scanner runs |
 | `EASY_EDITOR_SHOT=1` | Take one screenshot right after startup (debugging) |
 | `EASY_EDITOR_VERIFY=<script>` | Run a scripted interaction and screenshot after startup: `split` / `word` / `nav` / `enter` / `keys` / `findflow` / `insert` / `replace` (debugging; the legacy `CODE_EASY_*` prefix still works) |
+| `EASY_EDITOR_NEW_WINDOW=1` | Ignore the running instance and open a separate window, even when launched with a file (debugging; the legacy `CODE_EASY_*` prefix still works) |
 
 ## Tech stack
 
@@ -611,7 +617,7 @@ Everything is immediate-mode GUI: no QSS, no CSS, no webview. Widget state lives
 
 ## Code layout
 
-About 26,900 lines of Rust in a single binary crate, 24 source files:
+About 32,200 lines of Rust in a single binary crate, 25 source files:
 
 | File | Responsibility |
 |---|---|
@@ -639,6 +645,7 @@ About 26,900 lines of Rust in a single binary crate, 24 source files:
 | `src/ime.rs` | IME composition state, anchor handling |
 | `src/titlebar.rs` | System title bar colours (Windows only) |
 | `src/assoc.rs` | `.txt` association: the registry values to write as a plain list (unit-testable without touching this machine's registry), plus the thin `advapi32` call that writes them |
+| `src/instance.rs` | Single-instance hand-off (Windows only): the mutex that picks which process receives, a hidden message window that carries the path over, and the inbox `draw` drains — the decision rules stay plain functions so the tests never need a second process |
 
 ## Build, test and packaging
 
@@ -646,7 +653,7 @@ About 26,900 lines of Rust in a single binary crate, 24 source files:
 
 ```bash
 cargo check                             # type checking only, fastest
-cargo test                              # 361 unit tests
+cargo test                              # 408 unit tests
 cargo build                             # debug build → target/debug/easy-editor.exe
 cargo build --release                   # release build → target/release/easy-editor.exe
 cargo clippy --all-targets              # requires rustup component add clippy
@@ -668,7 +675,7 @@ cargo test -- --ignored --nocapture     # two tests that really spawn processes:
 mkdir -p dist/EasyEditor
 cp target/release/easy-editor.exe dist/EasyEditor/EasyEditor.exe   # keep it identical to the window title
 cp README.md README.zh-CN.md LICENSE dist/EasyEditor/
-powershell -NoProfile -Command "Compress-Archive -Path dist\EasyEditor -DestinationPath dist\EasyEditor-0.8.3-windows-x64.zip -Force"
+powershell -NoProfile -Command "Compress-Archive -Path dist\EasyEditor -DestinationPath dist\EasyEditor-0.8.4-windows-x64.zip -Force"
 ```
 
 For the `-with-rg` variant, drop `rg.exe` and `THIRD-PARTY-NOTICES.txt` into `dist\EasyEditor\` and compress again. Each package gets its own `.sha256.txt`.
@@ -698,6 +705,7 @@ The two icons cover different surfaces:
 
 - **Only Windows 10 / 11 x64 has been used day to day.** Windows-specific code (system title bar colours, exe resources, console switches) is wrapped in `#[cfg(windows)]`; other platforms should compile, but nobody has verified them.
 - **`.txt` association is registration, not takeover.** EasyEditor appears in "Open with" and in Settings → Default apps; it does not quietly become your default text editor, and on Win10/11 a program cannot make itself one — `UserChoice` is hash-protected ([why](#txt-file-association)).
+- **The window a double-click lands in is per exe, per logon session, and best-effort.** `target\release\` and an installed copy do not know about each other, and neither does the same build under another Windows account. If the receiving window is hung or has not drawn its first frame, the launcher stops waiting after about a second and opens its own window — two windows beats nothing. There is no UI switch for "always open separately"; `EASY_EDITOR_NEW_WINDOW=1` is the escape hatch.
 - Terminal shell auto-detection covers PowerShell 7 / Windows PowerShell / cmd / Git Bash / WSL. If it misses one, set the path by hand in the settings window's Terminal section — or add the shell itself with `+ 新增自定义 shell` if it is not one of those five flavours.
 - Large files rendered in read-only virtual mode (> 1 MB or > 20,000 lines) neither wrap nor scroll horizontally — widen the pane to see a long line. These files also refuse formatting.
 - Files over 16 MB are refused outright, with a message in the status bar.
@@ -735,6 +743,18 @@ A third trap hides behind the same symptom, and it is not in an input box at all
 ### Registering `.txt` happens in `new`, not in `bootstrap`
 
 `bootstrap` is what the headless tests construct the app with — it never touches `eframe`, and that is exactly why the registry write lives in `EasyEditorApp::new` instead: otherwise every `cargo test` run would register the *test binary* sitting in `target\debug\deps\` as this machine's text editor. `assoc::entries()` returns the whole registry plan as plain data, so the shape of it (quoting a path with spaces, `RegisteredApplications` pointing at the `Capabilities` key it just filled, only `.txt` offered, nothing touching `UserChoice`) is covered by tests that never open a key.
+
+### The hand-off is a mutex, a hidden window and one copy-data message
+
+Double-clicking a `.txt` starts a *new process*, and Explorer has no idea which windows EasyEditor already has open — so the newcomer has to find one and talk to it. Three pieces, each picked over an obvious alternative:
+
+- **A named mutex decides who receives.** `Local\EasyEditor.<fingerprint>` is created with `CreateMutexW` and its handle is deliberately never closed: while that process lives, `ERROR_ALREADY_EXISTS` tells every later launch someone is home. The fingerprint is FNV-1a over the canonicalised exe path, which is what stops `target\debug` from answering on behalf of an installed copy — a fixed name would have merged the two. `Local\` scopes it to the logon session, so a second user account keeps its own editor.
+- **A message-only window is the mailbox.** `CreateWindowExW` with `HWND_MESSAGE` as the parent gives a window that exists for IPC alone: no taskbar entry, nothing in Alt-Tab, and, mainly, no dependence on the title. The alternative — subclassing the winit window procedure — means chaining a second `WndProc` onto a window this crate does not own, and finding the window by its title breaks the day the title changes.
+- **`WM_COPYDATA` carries the path.** The kernel moves the buffer across the process boundary, so there is no shared memory to lay out, no protocol to version, and no listening port for anything else on the machine to reach. The message lands on the listener thread, which is *not* the UI thread and has no business touching the tab tree: it pushes into `Inbox`, calls `Context::request_repaint` — an idle egui draws no frame, so the hand-off has to wake the app itself — and asks Windows to restore the main window.
+
+The rest is choosing to fail visibly. `SendMessageTimeoutW` with `SMTO_ABORTIFHUNG` and a one-second cap means a hung instance cannot swallow a double-click: the sender gives up and opens its own window. `FindWindowExW` is retried for a few hundred milliseconds because the primary may have won the mutex long before it finished creating its window. Only the mutex owner registers a mailbox at all, so there is never a second candidate to guess between. And a launch *without* a path is never handed over, because opening a second window on purpose is a thing people do. When that is wanted *with* a path, `EASY_EDITOR_NEW_WINDOW=1` skips the hand-off entirely — before the mutex is even claimed, so that instance neither receives nor competes for later double-clicks.
+
+`SetForegroundWindow` can simply be refused — the shell decides who owns the foreground. Windows then flashes the taskbar button by itself, which is the right amount of noise, so the app does not fight it. `instance::listen` is called from `EasyEditorApp::new` rather than `bootstrap` for the same reason as the registry write: `cargo test` must not leave a thread and a hidden window behind in every test process.
 
 ### Requesting focus interrupts IME composition
 
