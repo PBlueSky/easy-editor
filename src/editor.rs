@@ -56,6 +56,11 @@ pub struct OpenFile {
     /// 快捷键层排过来的跨行块操作（整行上下移动）。
     /// 编辑器在 `show` 里取走它，和键盘直接按下的那几种走同一条路。
     pub pending_block: Option<BlockCmd>,
+    /// 块编辑做完要让视口跟上光标。
+    ///
+    /// TextEdit 只在自己改了正文或选区时才自动滚；跨行块编辑是在它之前直接改的
+    /// `file.text`，它看不到这次改动，末行回车后新行就会掉在视口外面。
+    pub scroll_to_cursor: bool,
     /// 正生效的列块（Notepad++ 式矩形选区），None 就是普通选区。
     pub column: Option<ColumnBlock>,
     /// 快捷键层排过来的「把当前选区折成列块」。
@@ -116,6 +121,7 @@ impl OpenFile {
             pending_edit: None,
             pending_select: None,
             pending_block: None,
+            scroll_to_cursor: false,
             column: None,
             pending_column: false,
             large,
@@ -403,9 +409,18 @@ fn indent_cut(line: &str) -> usize {
     }
 }
 
-/// Tab：选区盖到的每一行行首补一段缩进，选区跟着一起变宽。
+/// Tab：有选区时给盖到的每一行行首补一段缩进，选区跟着一起变宽；
+/// 没有选区时就在光标处插一段缩进。
+///
+/// 空光标不能按「缩进当前行」处理：光标在行中间（比如刚敲完 `let x = `）按 Tab，
+/// 行首凭空多出四个空格，光标和正文的相对位置全乱了。
 fn indent_block(text: &str, a: usize, b: usize) -> Option<(String, usize, usize)> {
     let mut edits = BlockEdits { items: Vec::new() };
+    if a == b {
+        let at = a.min(text.len());
+        edits.push(at, 0, INDENT_UNIT.to_string());
+        return edits.finish(text, a, b);
+    }
     for start in BlockEdits::covered_starts(text, a, b) {
         edits.push(start, 0, INDENT_UNIT.to_string());
     }
@@ -619,6 +634,7 @@ fn apply_block(
     file.text = text;
     file.reindex();
     file.refresh_dirty();
+    file.scroll_to_cursor = true;
     let anchor = anchor.min(file.text.len());
     let primary = primary.min(file.text.len());
     let chars = |byte: usize| byte_to_char_index(&file.text, byte);
@@ -1150,6 +1166,7 @@ fn apply_column(
     file.text = text;
     file.reindex();
     file.refresh_dirty();
+    file.scroll_to_cursor = true;
     file.column = Some(block);
 
     let caret = char_to_byte(&file.text, block.caret_char).min(file.text.len());
@@ -1589,6 +1606,28 @@ pub fn show(
                 ui.scroll_to_rect(
                     Rect::from_x_y_ranges(ui.clip_rect().x_range(), y..=y + row_height),
                     Some(egui::Align::Center),
+                );
+            }
+
+            // 块编辑 / 列块改完正文后，把光标所在行滚进视口。
+            //
+            // 这几条路是在 `ui.add(TextEdit)` 之前直接改的 `file.text`，TextEdit 自己
+            // 没改过文本，`response.changed()` 是 false，它那套「跟着光标自动滚」不会
+            // 触发。不补这一下的话，在最后一行回车后新行就停在视口下面，滚动条不动。
+            // align 给 None：只在看不见时才滚，并且只滚到刚好露出来（末行即贴底）。
+            if std::mem::take(&mut file.scroll_to_cursor) {
+                let i = file.line.saturating_sub(1).min(line_count.saturating_sub(1));
+                let y = text_top + line_top(tops, i, line_count, row_height);
+                let mut bottom =
+                    text_top + line_bottom(tops, i, line_count, row_height, *text_height);
+                if i + 1 >= line_count {
+                    // 末行：把内容底边（含 TextEdit 的上下边距）一起算进去，
+                    // 滚动条才会真正滑到最底，而不是停在差几个像素的位置。
+                    bottom = bottom.max(ui.min_rect().bottom());
+                }
+                ui.scroll_to_rect(
+                    Rect::from_x_y_ranges(ui.clip_rect().x_range(), y..=bottom.max(y + row_height)),
+                    None,
                 );
             }
 
@@ -2129,15 +2168,25 @@ mod tests {
             "    ",
             "    aaa\n    bbb",
         );
-        // 空选区就按光标那一行算
+        // 空选区：缩进落在光标处，不动行首
         check_block(
             indent_block,
             "aaa\nbbb\n",
             5,
             5,
-            "aaa\n    bbb\n",
-            "aaa\n    b",
-            "aaa\n    b",
+            "aaa\nb    bb\n",
+            "aaa\nb    ",
+            "aaa\nb    ",
+        );
+        // 光标在行中间时插在光标处，行首不能凭空多出四个空格
+        check_block(
+            indent_block,
+            "let x = 1;\n",
+            8,
+            8,
+            "let x =     1;\n",
+            "let x =     ",
+            "let x =     ",
         );
     }
 

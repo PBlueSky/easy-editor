@@ -4,7 +4,7 @@
 
 一个用 **Rust + egui** 写的 Windows 桌面编辑器。功能不多，但每一样都能天天用：文件树、和文件页签排在同一条上的终端页签、递归分屏、文本内工作日志块、能连 MySQL 的 SQL 块（结果就摆在正文下面）、光标位置前后跳转、全局搜索、查找替换、语法高亮，快捷键全部可改。
 
-**当前版本** v0.8.4 ｜ **平台** Windows 10 / 11 x64 ｜ **许可** MIT
+**当前版本** v0.8.5 ｜ **平台** Windows 10 / 11 x64 ｜ **许可** MIT
 
 发布包是**单文件 exe**（约 12 MB，压缩后 5.2 MB），不需要 .NET、Electron 或任何运行时。
 
@@ -65,7 +65,7 @@
 两个包都能用：没带 `rg.exe` 时全局搜索自动回退到内置扫描，只是大仓里慢一些。每个包旁边有同名 `.sha256.txt`，校验一下：
 
 ```powershell
-Get-FileHash .\EasyEditor-0.8.4-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\EasyEditor-0.8.5-windows-x64.zip -Algorithm SHA256
 ```
 
 ### 从源码跑
@@ -159,13 +159,15 @@ cargo run -- src\app.rs                 # 启动并打开某个文件
 
 | 按键 | 多行选中时 | 只有光标时 |
 |---|---|---|
-| `Tab` | 盖到的每行行首补一段缩进（4 格空格） | 缩进光标那一行 |
+| `Tab` | 盖到的每行行首补一段缩进（4 格空格） | 就在光标处插一段缩进 |
 | `Shift+Tab` | 每行退一格缩进，本来没缩进的行不动 | 同样只动光标那一行 |
 | `Enter` | 用带缩进的换行替掉选区 | 换行接上当前行的缩进 |
 | `Ctrl+D` | 复制选中的那几行，复制出来的部分保持选中 | 复制光标所在行，光标停到复制出来的那一行 |
 | `Alt+Shift+↑` / `Alt+Shift+↓` | 整段和上 / 下面那一行换个位置，选区跟着走 | 同样，只换光标那一行 |
 
 做完以后选区和光标仍旧盖着**结果**，所以同一个键连着按就能一路缩进、一路移动，不用重新选。选区尾巴正好落在下一行行首，算「把上一行连换行一起选了」，不会把那一行捎带进来。`Tab` 不再被 egui 拿去切控件（TextEdit 开了 `lock_focus(true)`），留在正文里当缩进用。输入法组字途中这几个键都让路给输入法。
+
+改完视口也跟着光标走：在最后一行按 `Enter`，新起的那一行马上滚进视野，不会停在下边看不见的地方。
 
 只有上下移动那两条进了快捷键表（`F1` → 快捷键，「上移整行」/「下移整行」）。`Alt+↑/↓` 已经给了「聚焦上/下面板」，所以移动整行多按一个 `Shift`；归属按「修饰键完全吻合优先」判，两套键不会互相抢。`Tab`、`Shift+Tab`、`回车`、`Ctrl+D` 故意不进快捷键表：它们属于打字这一层，一旦成了可绑定动作，界面里每个单行输入框都会把这几种键吃掉。
 
@@ -675,7 +677,7 @@ cargo test -- --ignored --nocapture     # 两条会真起进程：PTY 端到端 
 mkdir -p dist/EasyEditor
 cp target/release/easy-editor.exe dist/EasyEditor/EasyEditor.exe   # 和窗口标题保持一致
 cp README.md README.zh-CN.md LICENSE dist/EasyEditor/
-powershell -NoProfile -Command "Compress-Archive -Path dist\EasyEditor -DestinationPath dist\EasyEditor-0.8.4-windows-x64.zip -Force"
+powershell -NoProfile -Command "Compress-Archive -Path dist\EasyEditor -DestinationPath dist\EasyEditor-0.8.5-windows-x64.zip -Force"
 ```
 
 带 `rg.exe` 的那档把 `rg.exe` 和 `THIRD-PARTY-NOTICES.txt` 也放进 `dist\EasyEditor\` 再压一次，后缀写 `-with-rg`；两个包各配一份 `.sha256.txt`。

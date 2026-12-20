@@ -2829,6 +2829,49 @@ impl EasyEditorApp {
                     self.verify_stage += 1;
                 }
             }
+            // 末行回车后视口要跟到底：跳到末行（滚到底）→ 塞一次真实 Enter → 截图
+            "scroll" => {
+                const STAGES: [u64; 5] = [400, 1200, 1800, 2400, 3000];
+                if self.verify_stage < STAGES.len() && ms >= STAGES[self.verify_stage] {
+                    match self.verify_stage {
+                        0 => {
+                            if let Some(idx) = self.active {
+                                // line_start_offset 是 1 基的：最后一行 = line_count
+                                let last = self.tabs[idx].line_count();
+                                let byte = line_start_offset(&self.tabs[idx].text, last);
+                                self.tabs[idx].pending_jump = Some(byte);
+                                self.tabs[idx].jump_without_focus = false;
+                            }
+                        }
+                        1 => {
+                            ctx.input_mut(|i| {
+                                i.events.push(egui::Event::Key {
+                                    key: Key::Enter,
+                                    physical_key: None,
+                                    pressed: true,
+                                    repeat: false,
+                                    modifiers: Modifiers::NONE,
+                                });
+                            });
+                        }
+                        2 => {
+                            if let Some(idx) = self.active {
+                                let f = &self.tabs[idx];
+                                println!(
+                                    "[verify] scroll 行数={} 光标行={} 列={} 尾行={:?}",
+                                    f.line_count(),
+                                    f.line,
+                                    f.col,
+                                    f.line_text(f.line_count().saturating_sub(1))
+                                );
+                            }
+                        }
+                        3 => self.take_screenshot(ctx),
+                        _ => {}
+                    }
+                    self.verify_stage += 1;
+                }
+            }
             _ => {}
         }
     }
@@ -6829,6 +6872,18 @@ mod tests {
 
         press_key(&mut app, &ctx, Key::Tab, Modifiers::SHIFT);
         assert_eq!(app.tabs[idx].text, "    aaa\n    bbb\nccc\n");
+    }
+
+    /// 光标在行中间按 Tab：缩进落在光标处，不能跑到行首去。
+    #[test]
+    fn tab_mid_line_indents_at_the_caret() {
+        let (ctx, mut app, idx) =
+            app_on_selection("easy-editor-app-block-tab-mid", "let x = 1;\n", 8, 8);
+
+        press_key(&mut app, &ctx, Key::Tab, Modifiers::NONE);
+        assert_eq!(app.tabs[idx].text, "let x =     1;\n");
+        assert_eq!(app.tabs[idx].caret_byte, 12);
+        assert_eq!((app.tabs[idx].line, app.tabs[idx].col), (1, 13));
     }
 
     /// 在缩进行尾按回车：新行接上上一行的缩进，状态栏的行/列也跟着到位。

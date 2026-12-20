@@ -4,7 +4,7 @@
 
 A Windows desktop editor written in **Rust + egui**. It does not have many features — it has the ones you use every day: file tree, terminal tabs that sit in the same strip as your file tabs, recursive split panes, journal blocks inside plain text files, SQL blocks that run against MySQL with the results sitting right under the text, cursor position back/forward, project-wide search, find and replace, syntax highlighting, and every keybinding is yours to change.
 
-**Current version** v0.8.4 | **Platform** Windows 10 / 11 x64 | **License** MIT
+**Current version** v0.8.5 | **Platform** Windows 10 / 11 x64 | **License** MIT
 
 The release package is a **single exe** (about 12 MB, 5.2 MB zipped). No .NET, no Electron, no runtime of any kind.
 
@@ -65,7 +65,7 @@ Grab one of the packages from the [Releases](https://github.com/PBlueSky/easy-ed
 Both packages work: without `rg.exe`, project-wide search silently falls back to the built-in scanner — a bit slower on large repos. Each package ships with a matching `.sha256.txt`; verify it:
 
 ```powershell
-Get-FileHash .\EasyEditor-0.8.4-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\EasyEditor-0.8.5-windows-x64.zip -Algorithm SHA256
 ```
 
 ### Run from source
@@ -159,13 +159,15 @@ Font size uses `Ctrl` + `+` / `-` and changes only the editor and terminal text 
 
 | Key | Multi-line selection | Caret only |
 |---|---|---|
-| `Tab` | Indent all touched lines by one unit (4 spaces) | Indent that line |
+| `Tab` | Indent all touched lines by one unit (4 spaces) | Insert one unit right at the caret |
 | `Shift+Tab` | Remove one unit from each touched line; a line with no indent is left alone | Same, on the caret's line |
 | `Enter` | Replace the selection with a newline that carries the first line's indentation | Newline continuing the current line's indentation |
 | `Ctrl+D` | Duplicate the selected lines and keep the copy selected | Duplicate the caret's line, caret lands on the copy |
 | `Alt+Shift+↑` / `Alt+Shift+↓` | Swap the whole block with the line above / below | Same, for the caret's single line |
 
 After any of them the selection and the caret still cover the *result*, so pressing the same key again continues the operation instead of asking you to re-select. A selection ending exactly on the next line's first character counts as "the line above, newline included" and does not drag that next line in. `Tab` stays inside the body instead of jumping to the next widget (`lock_focus(true)` on the TextEdit), and all five keys yield to an in-progress IME composition — while you are picking candidates, `Tab` and `Enter` belong to the input method.
+
+The viewport follows the caret after these edits too: press `Enter` on the last line and the new line scrolls into view right away instead of sitting just below the edge.
 
 Only the two moves are in the keybinding table (`F1` → Keybindings, 上移整行 / 下移整行). `Alt+↑ / ↓` was already taken by pane focus, which is why the chord carries an extra `Shift`; ownership goes to the *exact* chord, so the two never fight. `Tab`, `Shift+Tab`, `Enter` and `Ctrl+D` are deliberately not rebindable — they belong to typing, and giving them keybinding entries would swallow those keys in every single-line input box in the app.
 
@@ -675,7 +677,7 @@ cargo test -- --ignored --nocapture     # two tests that really spawn processes:
 mkdir -p dist/EasyEditor
 cp target/release/easy-editor.exe dist/EasyEditor/EasyEditor.exe   # keep it identical to the window title
 cp README.md README.zh-CN.md LICENSE dist/EasyEditor/
-powershell -NoProfile -Command "Compress-Archive -Path dist\EasyEditor -DestinationPath dist\EasyEditor-0.8.4-windows-x64.zip -Force"
+powershell -NoProfile -Command "Compress-Archive -Path dist\EasyEditor -DestinationPath dist\EasyEditor-0.8.5-windows-x64.zip -Force"
 ```
 
 For the `-with-rg` variant, drop `rg.exe` and `THIRD-PARTY-NOTICES.txt` into `dist\EasyEditor\` and compress again. Each package gets its own `.sha256.txt`.
