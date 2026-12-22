@@ -71,6 +71,27 @@ fn tree_row_h(ui: &mut Ui) -> f32 {
     ui.text_style_height(&egui::TextStyle::Body) + 5.5
 }
 
+/// 侧栏里一行「标签 + 值」：值太长就截断，悬停看全文。
+///
+/// 水平布局里不换行的文字会把内容的最小宽度顶出去，而侧栏宽度是照内容最小宽度
+/// 存下来的——一条长连接串就能把面板撑到半屏宽，还拖不回来。
+fn info_row(ui: &mut Ui, label: &str, value: &str, color: egui::Color32) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(crate::theme::xs(ui)).weak());
+        ui.add(
+            egui::Label::new(
+                RichText::new(value.to_owned())
+                    .size(crate::theme::sm(ui))
+                    .strong()
+                    .color(color),
+            )
+            .truncate()
+            .selectable(false),
+        )
+        .on_hover_text(value);
+    });
+}
+
 /// 树的一行骨架：整行矩形、命中、悬停底色、以及祖先各层的淡竖线。
 ///
 /// 以前每层靠 `add_space` 推空格，父子关系全凭数格子，行与行还高低不齐；
@@ -999,8 +1020,21 @@ impl DatabasePanel {
                     }
                 }
                 let up = self.online().len();
-                ui.label(weak(format!("已连接 {up} / {}", self.connections.len())));
-                ui.label(RichText::new("数据库连接").strong().size(crate::theme::md(ui)));
+                // 两段字都允许截断：面板被拖窄时，这排按钮和计数不该把宽度撑回去
+                ui.add(
+                    egui::Label::new(weak(format!("已连接 {up} / {}", self.connections.len())))
+                        .truncate()
+                        .selectable(false),
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("数据库连接")
+                            .strong()
+                            .size(crate::theme::md(ui)),
+                    )
+                    .truncate()
+                    .selectable(false),
+                );
             });
         });
         ui.separator();
@@ -1040,28 +1074,19 @@ impl DatabasePanel {
                     ui.set_width(ui.available_width());
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("默认连接").size(crate::theme::xs(ui)).weak());
-                            ui.label(
-                                RichText::new(format!("{active} · {target}"))
-                                    .size(crate::theme::sm(ui))
-                                    .strong()
-                                    .color(color),
-                            );
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("当前库").size(crate::theme::xs(ui)).weak());
-                            ui.label(
-                                RichText::new(if database.is_empty() {
-                                    "（配置里没填库）".to_owned()
-                                } else {
-                                    database.clone()
-                                })
-                                .size(crate::theme::sm(ui))
-                                .strong()
-                                .color(color),
-                            );
-                        });
+                        // 值一律截断 + 悬停给全文：侧栏宽度是用户拖出来的，长连接串
+                        // 不该反过来把内容的最小宽度顶出去、把整块面板撑到半屏宽。
+                        info_row(ui, "默认连接", &format!("{active} · {target}"), color);
+                        info_row(
+                            ui,
+                            "当前库",
+                            if database.is_empty() {
+                                "（配置里没填库）"
+                            } else {
+                                &database
+                            },
+                            color,
+                        );
                         // 连接/断开这一颗摆在这儿，不藏在右键里：
                         // 「配了十条只想连两条」的时候，得有一处明说怎么连、怎么放掉。
                         ui.horizontal(|ui| {
@@ -1079,12 +1104,18 @@ impl DatabasePanel {
                                     self.connect_now(&active);
                                 }
                             }
-                            ui.label(
-                                RichText::new(format!("{mark} {state}"))
-                                    .size(crate::theme::xs(ui))
-                                    .strong()
-                                    .color(mark_color),
-                            );
+                            let state_text = format!("{mark} {state}");
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&state_text)
+                                        .size(crate::theme::xs(ui))
+                                        .strong()
+                                        .color(mark_color),
+                                )
+                                .truncate()
+                                .selectable(false),
+                            )
+                            .on_hover_text(&state_text);
                         });
                     });
                 });
@@ -1112,7 +1143,16 @@ impl DatabasePanel {
     /// 不然「测试连接」点下去像没反应。
     fn status_row(&self, ui: &mut Ui) {
         ui.separator();
-        ui.label(RichText::new(self.status.clone()).size(crate::theme::xs(ui)).weak());
+        ui.add(
+            egui::Label::new(
+                RichText::new(self.status.clone())
+                    .size(crate::theme::xs(ui))
+                    .weak(),
+            )
+            .truncate()
+            .selectable(false),
+        )
+        .on_hover_text(&self.status);
     }
 
     /// 一棵连接子树。`queued` 是这条连接此刻排着的语句条数（结果区给的）。

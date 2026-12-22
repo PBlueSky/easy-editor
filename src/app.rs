@@ -10114,4 +10114,143 @@ mod tests {
 
         std::fs::remove_dir_all(&other).unwrap();
     }
+
+    /// 点最后一行下面的空白也得把光标落到文末。
+    ///
+    /// TextEdit 只占排出来的那几行高，下面一大片是 ScrollArea 的空地：从前点它
+    /// 既不改光标也不要焦点，光标留在上一句，接着 Ctrl+Enter 跑的还是上一句，
+    /// 用户以为「最后一条怎么都执行不了」。
+    #[test]
+    fn clicking_below_the_last_line_puts_the_caret_on_it() {
+        let (ctx, mut app, dir) = app_in_folder("ee_sql_click_blank", "x\n");
+        app.database = mock_database();
+        let file = dir.join("q.sql");
+        let text =
+            "-- sql 查询 2026-12-20 10:00 [待执行] conn=本机\nSELECT 1;\nSELECT 2;\nSELECT 3;\n";
+        std::fs::write(&file, text).unwrap();
+        app.open_file(file, None);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let idx = app.active.unwrap();
+        let out = frame(&mut app, &ctx, vec![]);
+        let marks = seen(&out);
+        let r = marks
+            .iter()
+            .find(|(t, _)| t.contains("SELECT 3;"))
+            .map(|(_, r)| *r)
+            .expect("屏上找不到正文");
+        let lines = text.split('\n').count();
+        let row = |i: usize| {
+            egui::pos2(
+                r.left() + 30.0,
+                r.top() + r.height() * (i as f32 + 0.5) / lines as f32,
+            )
+        };
+        // 先停在倒数第二句，再点最后一行下面的空白
+        tap(&mut app, &ctx, row(2));
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.tabs[idx].line, 3, "那一下没点进倒数第二行");
+        tap(&mut app, &ctx, egui::pos2(r.center().x, r.bottom() + 40.0));
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            app.tabs[idx].caret_byte,
+            text.len(),
+            "点最后一行下面的空白，光标该落到文末"
+        );
+        press_key(&mut app, &ctx, Key::Enter, Modifiers::CTRL);
+        assert!(
+            app.status.contains("第 3/3 句"),
+            "最后一行该跑最后一句：{}",
+            app.status
+        );
+    }
+
+    /// 长连接串不能把数据库侧栏撑宽，拖拽还得收得回去。
+    ///
+    /// 侧栏宽度是照内容最小宽度存的：水平布局里不换行的长文本会把最小宽度顶出去，
+    /// 一条长连接串就能把面板撑到上限 900，之后怎么拖都缩不回来。
+    #[test]
+    fn a_long_connection_string_does_not_stretch_the_sidebar() {
+        let (ctx, mut app, dir) = app_in_folder("ee_db_side_wide", "hello\n");
+        app.open_file(dir.join("a.txt"), None);
+        app.database = DatabasePanel::with_hub(
+            crate::db::DbHub::with_driver(|_| Ok(Box::new(crate::db::MockDriver::new()))),
+            vec![crate::db::ConnectionSpec {
+                name: "超长的连接名字超长的连接名字超长的连接名字超长的连接名字".into(),
+                host: "very-long-host-name.example.internal.company.com".into(),
+                user: "very_long_user_name_for_testing".into(),
+                database: "a_very_long_database_name_for_testing".into(),
+                ..Default::default()
+            }],
+        );
+        app.side = SideTab::Database;
+        app.show_side = true;
+        for _ in 0..5 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let out = frame(&mut app, &ctx, vec![]);
+        let marks = seen(&out);
+        // 默认宽 300：标题和值都该在侧栏里面，不能伸到半屏
+        let title = marks
+            .iter()
+            .find(|(t, _)| t == "数据库连接")
+            .map(|(_, r)| *r)
+            .expect("侧栏标题没画出来");
+        assert!(
+            title.right() < 320.0,
+            "长连接串把侧栏撑宽了：标题右缘在 {}",
+            title.right()
+        );
+        let long = marks
+            .iter()
+            .filter(|(t, _)| t.starts_with("超长的连接名字"))
+            .collect::<Vec<_>>();
+        assert!(!long.is_empty(), "长连接名一处都没画出来");
+        for (t, r) in long {
+            assert!(
+                r.right() < 320.0,
+                "长连接串没截断，伸到了 {}：{t}",
+                r.right()
+            );
+        }
+
+        // 拖侧栏右边缘往左收：管理 / 刷新两颗按钮得跟着挪进来
+        let before = marks
+            .iter()
+            .find(|(t, _)| t == "管理")
+            .map(|(_, r)| r.right())
+            .expect("侧栏「管理」没画出来");
+        let drag = |app: &mut EasyEditorApp, at: egui::Pos2, pressed: bool| {
+            frame(
+                app,
+                &ctx,
+                vec![egui::Event::PointerMoved(at), egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            )
+        };
+        let start = egui::pos2(300.0, 400.0);
+        let end = egui::pos2(190.0, 400.0);
+        drag(&mut app, start, true);
+        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(egui::pos2(260.0, 400.0))]);
+        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(end)]);
+        drag(&mut app, end, false);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let out = frame(&mut app, &ctx, vec![]);
+        let after = seen(&out)
+            .iter()
+            .find(|(t, _)| t == "管理")
+            .map(|(_, r)| r.right())
+            .expect("拖完之后「管理」不见了");
+        assert!(
+            after < before - 60.0,
+            "侧栏拖不窄：管理右缘 {before} -> {after}"
+        );
+    }
 }

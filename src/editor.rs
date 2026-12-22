@@ -1561,6 +1561,32 @@ pub fn show(
 
             let response = ui.add(editor);
 
+            // 点在最后一行下面的空白里：TextEdit 只占排版出来的那几行高，下面这一大片
+            // 是 ScrollArea 的空地，这一下既不改光标也不抢焦点——光标留在原处，用户以为
+            // 点到了最后一行，接着 Ctrl+Enter 跑的还是上一句。按编辑器惯例，落到文末。
+            if blank_below_click(ui, &response, wrap).is_some() {
+                let end = file.text.len();
+                let chars = byte_to_char_index(&file.text, end);
+                let (line, col) = char_index_to_pos(&file.text, chars);
+                file.caret_byte = end;
+                file.line = line;
+                file.col = col;
+                file.selection.clear();
+                file.selection_range = None;
+                if let Some(mut state) = TextEdit::load_state(ui.ctx(), edit_id) {
+                    state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::one(CCursor::new(chars))));
+                    state.store(ui.ctx(), edit_id);
+                }
+                // 同上面 want_focus 的道理：焦点只能在 TextEdit 自己 interact 完之后要，
+                // 已经拿着焦点时也别再要，免得打断输入法组字
+                if !ui.memory(|m| m.has_focus(edit_id)) {
+                    ui.memory_mut(|m| m.request_focus(edit_id));
+                }
+                ui.ctx().request_repaint();
+            }
+
             // 按住 Alt 拖选（Notepad++ 的习惯）：松手那一帧把这条线性选区折成矩形。
             // 拖的途中不折：egui 每帧都拿它的按下点重算选区，写回去的竖线撑不过下一帧。
             if response.drag_stopped() && ui.input(|i| i.modifiers.alt) {
@@ -1859,6 +1885,26 @@ pub fn human_size(bytes: usize) -> String {
     } else {
         format!("{bytes} B")
     }
+}
+
+/// 这一帧是不是按在了正文最后一行下面的空白里（滚动条那一条不算）。
+///
+/// TextEdit 的矩形只到排出来的最后一行，下面那一大片是 ScrollArea 的空地，
+/// 点它既不改光标也不要焦点。给出来的是按下的位置，调用方拿它把光标落到文末。
+fn blank_below_click(ui: &Ui, response: &egui::Response, wrap: bool) -> Option<egui::Pos2> {
+    let pos = ui.input(|i| {
+        i.pointer
+            .primary_pressed()
+            .then(|| i.pointer.interact_pos())
+            .flatten()
+    })?;
+    let view = ui.clip_rect();
+    let scroll = &ui.spacing().scroll;
+    // 滚动条贴着视口右边；不折行时底下还多一条横向的
+    let bar = scroll.bar_width + scroll.bar_outer_margin + 1.0;
+    let bottom = if wrap { view.max.y } else { view.max.y - bar };
+    let live = egui::Rect::from_min_max(view.min, egui::pos2(view.max.x - bar, bottom));
+    (live.contains(pos) && pos.y > response.rect.bottom()).then_some(pos)
 }
 
 /// 拖选靠近视口左右边缘时自动横向滚动。
